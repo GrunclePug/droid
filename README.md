@@ -47,12 +47,14 @@ Print guided instructions for downloading and verifying a BYO Bliss OS x86_64 im
 droid install --guide
 ```
 
-Create an instance from a verified Bliss OS ISO, start it, and open the Wayland viewer:
+Create an instance from a verified Bliss OS ISO (if a single `.iso` is in `$XDG_DATA_HOME/droid/images/`, `--iso` can be omitted), start it, and open the Wayland viewer:
 
 ```sh
 droid install main --iso /path/to/Bliss-v16.9.7-x86_64-OFFICIAL-gapps-20241011.iso
-droid run main
+droid
 ```
+
+Running `droid` (or `make run`) with no arguments launches `main` (or the sole configured instance), lists instances if several exist, or prints setup instructions when none are configured yet.
 
 Run headlessly for automation or coding agents, then attach a viewer later:
 

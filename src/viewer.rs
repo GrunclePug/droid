@@ -65,7 +65,7 @@ use crate::dbus_client::{
     DisplayCommand, DmaBufScanout, PIXMAN_X8R8G8B8, QemuDisplayClient, ScanoutEvent, ShmFramebuffer,
 };
 use crate::hud::render_hud;
-use crate::input::{GuestAction, HostEvent, InputEngine, window_to_guest_norm};
+use crate::input::{GuestAction, HostEvent, InputEngine, letterbox_rect, window_to_guest_norm};
 use crate::instance::{live_status, load_instance};
 use crate::ipc::{IpcRequest, send_request};
 use crate::keymap::{MouseButton, TouchProfile};
@@ -217,10 +217,31 @@ fn run_wayland_loop(
         .as_ref()
         .map(|vp| vp.get_viewport(window.wl_surface(), &qh, NoopDispatch));
 
-    // Stacked HUD overlay subsurface with empty input region so pointer clicks pass straight through.
-    let (hud_subsurface, hud_surface) = if let Some(sub) = &subcompositor {
+    // Layer 1: aspect-preserved guest video subsurface (empty input region so pointer coords stay
+    // window-relative on `window.wl_surface()`).
+    let (video_subsurface, video_surface, video_viewport) = if let Some(sub) = &subcompositor {
         let (sub_surf, wl_surf) = sub.create_subsurface(window.wl_surface().clone(), &qh);
         sub_surf.place_above(window.wl_surface());
+        sub_surf.set_desync();
+        let empty_region = compositor.wl_compositor().create_region(&qh, NoopDispatch);
+        wl_surf.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+        let vp = viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(&wl_surf, &qh, NoopDispatch));
+        (Some(sub_surf), Some(wl_surf), vp)
+    } else {
+        (None, None, None)
+    };
+
+    // Layer 2: stacked HUD overlay subsurface placed above video, aligned to the same letterbox rect.
+    let (hud_subsurface, hud_surface) = if let Some(sub) = &subcompositor {
+        let (sub_surf, wl_surf) = sub.create_subsurface(window.wl_surface().clone(), &qh);
+        if let Some(vs) = &video_surface {
+            sub_surf.place_above(vs);
+        } else {
+            sub_surf.place_above(window.wl_surface());
+        }
         sub_surf.set_desync();
         let empty_region = compositor.wl_compositor().create_region(&qh, NoopDispatch);
         wl_surf.set_input_region(Some(&empty_region));
@@ -232,6 +253,7 @@ fn run_wayland_loop(
 
     window.commit();
 
+    let backdrop_pool = SlotPool::new(4096, &shm).context("create backdrop wl_shm pool")?;
     let main_pool = SlotPool::new((initial_w * initial_h * 4) as usize, &shm)
         .context("create main wl_shm pool")?;
     let hud_pool = SlotPool::new((initial_w * initial_h * 4) as usize, &shm)
@@ -262,13 +284,19 @@ fn run_wayland_loop(
         data_device_manager,
         window,
         main_viewport,
+        video_subsurface,
+        video_surface,
+        video_viewport,
         hud_subsurface,
         hud_surface,
+        backdrop_pool,
         main_pool,
         hud_pool,
+        active_backdrop_buf: None,
         active_dmabuf_buf: None,
         active_shm_buf: None,
         active_hud_buf: None,
+        dmabuf_crop: None,
         dmabuf_y0_top: true,
         configured: false,
         closed: false,
@@ -277,6 +305,7 @@ fn run_wayland_loop(
         guest_w: initial_w,
         guest_h: initial_h,
         shm_fb,
+        backdrop_dirty: true,
         shm_dirty: dbus_client.is_none(),
         hud_dirty: true,
         dbus_cmd: dbus_client.as_ref().map(QemuDisplayClient::command_sender),
@@ -366,8 +395,11 @@ fn run_wayland_loop(
             app.process_host_event(HostEvent::Tick { dt_ms }, &qh);
         }
 
-        // Present pending SHM or HUD updates once configured.
+        // Present pending backdrop, SHM, or HUD updates once configured.
         if app.configured {
+            if app.backdrop_dirty {
+                app.present_backdrop();
+            }
             if app.shm_dirty && app.active_dmabuf_buf.is_none() {
                 app.present_shm_frame();
             }
@@ -414,14 +446,20 @@ struct ViewerApp {
 
     window: Window,
     main_viewport: Option<wp_viewport::WpViewport>,
+    video_subsurface: Option<wl_subsurface::WlSubsurface>,
+    video_surface: Option<wl_surface::WlSurface>,
+    video_viewport: Option<wp_viewport::WpViewport>,
     hud_subsurface: Option<wl_subsurface::WlSubsurface>,
     hud_surface: Option<wl_surface::WlSurface>,
+    backdrop_pool: SlotPool,
     main_pool: SlotPool,
     hud_pool: SlotPool,
 
+    active_backdrop_buf: Option<Buffer>,
     active_dmabuf_buf: Option<wl_buffer::WlBuffer>,
     active_shm_buf: Option<Buffer>,
     active_hud_buf: Option<Buffer>,
+    dmabuf_crop: Option<(u32, u32, u32, u32, u32, u32)>,
     dmabuf_y0_top: bool,
 
     configured: bool,
@@ -432,6 +470,7 @@ struct ViewerApp {
     guest_h: u32,
 
     shm_fb: ShmFramebuffer,
+    backdrop_dirty: bool,
     shm_dirty: bool,
     hud_dirty: bool,
 
@@ -474,12 +513,19 @@ impl ViewerApp {
                     if let Some(buf) = self.active_dmabuf_buf.take() {
                         buf.destroy();
                     }
+                    self.dmabuf_crop = None;
+                    let dims_changed =
+                        self.guest_w != width.max(1) || self.guest_h != height.max(1);
                     self.guest_w = width.max(1);
                     self.guest_h = height.max(1);
                     self.input.set_dimensions(self.guest_w, self.guest_h);
                     self.shm_fb
                         .apply_scanout(width, height, stride, pixman_format, &data);
                     self.shm_dirty = true;
+                    if dims_changed {
+                        self.backdrop_dirty = true;
+                        self.hud_dirty = true;
+                    }
                 }
                 ScanoutEvent::ShmUpdate {
                     x,
@@ -506,10 +552,13 @@ impl ViewerApp {
                     if self.configured
                         && let Some(buf) = &self.active_dmabuf_buf
                     {
-                        let surf = self.window.wl_surface();
+                        let surf = self
+                            .video_surface
+                            .as_ref()
+                            .unwrap_or_else(|| self.window.wl_surface());
                         surf.attach(Some(buf), 0, 0);
                         surf.damage_buffer(x, y, width, height);
-                        self.update_main_viewport();
+                        self.apply_video_viewport();
                         surf.commit();
                     }
                 }
@@ -519,6 +568,16 @@ impl ViewerApp {
                 ScanoutEvent::Disabled | ScanoutEvent::CursorDefine { .. } => {}
             }
         }
+    }
+
+    fn content_rect(&self) -> (i32, i32, u32, u32) {
+        let (ox, oy, rw, rh) = letterbox_rect(self.win_w, self.win_h, self.guest_w, self.guest_h);
+        (
+            ox.round() as i32,
+            oy.round() as i32,
+            (rw.round().max(1.0)) as u32,
+            (rh.round().max(1.0)) as u32,
+        )
     }
 
     fn attach_dmabuf(&mut self, scanout: DmaBufScanout, qh: &QueueHandle<Self>) {
@@ -546,34 +605,122 @@ impl ViewerApp {
         } else {
             zwp_linux_buffer_params_v1::Flags::YInvert
         };
-        let bw = i32::try_from(scanout.backing_width.max(scanout.width)).unwrap_or(1);
-        let bh = i32::try_from(scanout.backing_height.max(scanout.height)).unwrap_or(1);
+        let bw_u = scanout.backing_width.max(scanout.width);
+        let bh_u = scanout.backing_height.max(scanout.height);
+        let bw = i32::try_from(bw_u).unwrap_or(1);
+        let bh = i32::try_from(bh_u).unwrap_or(1);
         let (buf, _params_obj) = params.create_immed(bw, bh, scanout.fourcc, flags, qh);
 
         if let Some(old) = self.active_dmabuf_buf.replace(buf) {
             old.destroy();
         }
+        let dims_changed = self.guest_w != scanout.width || self.guest_h != scanout.height;
         self.dmabuf_y0_top = scanout.y0_top;
+        self.dmabuf_crop = Some((
+            scanout.x,
+            scanout.y,
+            scanout.width,
+            scanout.height,
+            bw_u,
+            bh_u,
+        ));
         self.guest_w = scanout.width;
         self.guest_h = scanout.height;
         self.input.set_dimensions(self.guest_w, self.guest_h);
 
+        if dims_changed {
+            self.backdrop_dirty = true;
+            self.hud_dirty = true;
+        }
+
         if self.configured
             && let Some(buf) = &self.active_dmabuf_buf
         {
-            let surf = self.window.wl_surface();
+            let surf = self
+                .video_surface
+                .as_ref()
+                .unwrap_or_else(|| self.window.wl_surface());
             surf.attach(Some(buf), 0, 0);
             surf.damage_buffer(0, 0, bw, bh);
-            self.update_main_viewport();
+            self.apply_video_viewport();
             surf.commit();
+            if self.video_surface.is_some() {
+                self.window.commit();
+            }
         }
     }
 
-    fn update_main_viewport(&self) {
-        if let Some(vp) = &self.main_viewport {
-            let w = i32::try_from(self.win_w.max(1)).unwrap_or(1);
-            let h = i32::try_from(self.win_h.max(1)).unwrap_or(1);
-            vp.set_destination(w, h);
+    fn apply_video_viewport(&self) {
+        let (ox, oy, rw, rh) = self.content_rect();
+        if let Some(sub) = &self.video_subsurface {
+            sub.set_position(ox, oy);
+            if let Some(vp) = &self.video_viewport {
+                if let Some((cx, cy, cw, ch, bw, bh)) = self.dmabuf_crop
+                    && (cx != 0 || cy != 0 || cw != bw || ch != bh)
+                {
+                    vp.set_source(f64::from(cx), f64::from(cy), f64::from(cw), f64::from(ch));
+                } else {
+                    vp.set_source(-1.0, -1.0, -1.0, -1.0);
+                }
+                vp.set_destination(
+                    i32::try_from(rw).unwrap_or(1),
+                    i32::try_from(rh).unwrap_or(1),
+                );
+            }
+        } else if let Some(vp) = &self.main_viewport {
+            vp.set_destination(
+                i32::try_from(self.win_w.max(1)).unwrap_or(1),
+                i32::try_from(self.win_h.max(1)).unwrap_or(1),
+            );
+        }
+    }
+
+    fn present_backdrop(&mut self) {
+        if self.video_surface.is_none() {
+            self.backdrop_dirty = false;
+            return;
+        }
+        let (buf_w, buf_h) = if self.main_viewport.is_some() {
+            (1i32, 1i32)
+        } else {
+            (
+                i32::try_from(self.win_w.max(1)).unwrap_or(1),
+                i32::try_from(self.win_h.max(1)).unwrap_or(1),
+            )
+        };
+        let stride = buf_w * 4;
+        match self
+            .backdrop_pool
+            .create_buffer(buf_w, buf_h, stride, wl_shm::Format::Xrgb8888)
+        {
+            Ok((buffer, canvas)) => {
+                let (pxs, _) = canvas.as_chunks_mut::<4>();
+                for px in pxs {
+                    // Matte dark slate backdrop for letterbox bars.
+                    *px = [0x17, 0x10, 0x0c, 0xff];
+                }
+                let surf = self.window.wl_surface();
+                if let Err(err) = buffer.attach_to(surf) {
+                    warn!("attach backdrop buffer failed: {err}");
+                    return;
+                }
+                if let Some(vp) = &self.main_viewport {
+                    vp.set_destination(
+                        i32::try_from(self.win_w.max(1)).unwrap_or(1),
+                        i32::try_from(self.win_h.max(1)).unwrap_or(1),
+                    );
+                }
+                self.apply_video_viewport();
+                if let Some(hud_sub) = &self.hud_subsurface {
+                    let (ox, oy, _, _) = self.content_rect();
+                    hud_sub.set_position(ox, oy);
+                }
+                surf.damage_buffer(0, 0, buf_w, buf_h);
+                surf.commit();
+                self.active_backdrop_buf = Some(buffer);
+                self.backdrop_dirty = false;
+            }
+            Err(err) => warn!("allocate backdrop SHM buffer failed: {err}"),
         }
     }
 
@@ -594,14 +741,20 @@ impl ViewerApp {
             Ok((buffer, canvas)) => {
                 let copy_len = canvas.len().min(self.shm_fb.argb.len());
                 canvas[..copy_len].copy_from_slice(&self.shm_fb.argb[..copy_len]);
-                let surf = self.window.wl_surface();
+                let surf = self
+                    .video_surface
+                    .as_ref()
+                    .unwrap_or_else(|| self.window.wl_surface());
                 if let Err(err) = buffer.attach_to(surf) {
                     warn!("attach SHM buffer failed: {err}");
                     return;
                 }
                 surf.damage_buffer(0, 0, iw, ih);
-                self.update_main_viewport();
+                self.apply_video_viewport();
                 surf.commit();
+                if self.video_surface.is_some() {
+                    self.window.commit();
+                }
                 self.active_shm_buf = Some(buffer);
                 self.shm_dirty = false;
             }
@@ -614,8 +767,7 @@ impl ViewerApp {
             self.hud_dirty = false;
             return;
         };
-        let w = self.win_w.max(1);
-        let h = self.win_h.max(1);
+        let (ox, oy, w, h) = self.content_rect();
         let hud_state = self.input.hud_state();
         let canvas = render_hud(w, h, &hud_state, self.profile.as_ref());
         let iw = i32::try_from(w).unwrap_or(1);
@@ -631,7 +783,7 @@ impl ViewerApp {
                 let copy_len = dst.len().min(src.len());
                 dst[..copy_len].copy_from_slice(&src[..copy_len]);
                 if let Some(sub) = &self.hud_subsurface {
-                    sub.set_position(0, 0);
+                    sub.set_position(ox, oy);
                 }
                 if let Err(err) = buffer.attach_to(&hud_surf) {
                     warn!("attach HUD subsurface buffer failed: {err}");
@@ -639,6 +791,7 @@ impl ViewerApp {
                 }
                 hud_surf.damage_buffer(0, 0, iw, ih);
                 hud_surf.commit();
+                self.window.commit();
                 self.active_hud_buf = Some(buffer);
                 self.hud_dirty = false;
             }
@@ -830,12 +983,15 @@ impl WindowHandler for ViewerApp {
             self.win_h = h.get();
         }
         self.configured = true;
+        self.backdrop_dirty = true;
         self.hud_dirty = true;
         if self.active_dmabuf_buf.is_none() {
             self.shm_dirty = true;
         } else {
-            self.update_main_viewport();
-            self.window.commit();
+            self.apply_video_viewport();
+            if let Some(vs) = &self.video_surface {
+                vs.commit();
+            }
         }
     }
 }

@@ -12,8 +12,8 @@ use droid::backend::qemu::QemuBackend;
 use droid::config::{BLISS_SETUP_GUIDE, DisplayMode, GpuMode};
 use droid::daemon::{run_supervisor, start_instance_daemon, stop_instance};
 use droid::instance::{
-    CreateInstanceArgs, create_instance, list_instances, live_status, remove_instance,
-    snapshot_list, snapshot_restore, snapshot_save,
+    CreateInstanceArgs, create_instance, discover_isos, list_instances, live_status,
+    remove_instance, snapshot_list, snapshot_restore, snapshot_save,
 };
 use droid::ipc::{IpcPayload, IpcRequest, send_request};
 use droid::keymap::TouchProfile;
@@ -36,7 +36,7 @@ struct Cli {
     root: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -379,7 +379,11 @@ fn run(cli: Cli) -> Result<()> {
     };
     let json = cli.json;
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return run_default(&paths, json);
+    };
+
+    match command {
         Commands::Install(args) => {
             if args.guide || (args.name.is_none() && args.iso.is_none() && args.disk.is_none()) {
                 if json {
@@ -392,11 +396,24 @@ fn run(cli: Cli) -> Result<()> {
             let name = args
                 .name
                 .context("instance name is required (or pass --guide)")?;
+            let iso = if args.iso.is_none() && args.disk.is_none() {
+                let found = discover_isos(&paths);
+                if found.len() == 1 {
+                    if !json {
+                        println!("using detected image {}", found[0].display());
+                    }
+                    Some(found[0].clone())
+                } else {
+                    None
+                }
+            } else {
+                args.iso
+            };
             let cfg = create_instance(
                 &paths,
                 CreateInstanceArgs {
                     name,
-                    iso: args.iso,
+                    iso,
                     disk: args.disk,
                     disk_gib: args.disk_gib,
                     cpus: args.cpus,
@@ -735,6 +752,68 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn run_default(paths: &AppPaths, json: bool) -> Result<()> {
+    let items = list_instances(paths)?;
+    if let Some(target) = items
+        .iter()
+        .find(|it| it.name == "main")
+        .or_else(|| (items.len() == 1).then(|| &items[0]))
+    {
+        let _status = start_instance_daemon(
+            paths,
+            &target.name,
+            StartOptions {
+                headless: false,
+                no_audio: false,
+            },
+        )?;
+        return attach_viewer(paths, &target.name, ViewerOptions::default());
+    }
+
+    if !items.is_empty() {
+        if json {
+            return print_json(&serde_json::json!({ "ok": true, "instances": items }));
+        }
+        println!(
+            "{:<16} {:<9} {:<8} {:<9} {:<11} {:<6}",
+            "NAME", "STATE", "MODE", "GPU", "RES", "ADB"
+        );
+        for it in items {
+            let state = if it.running { "running" } else { "stopped" };
+            println!(
+                "{:<16} {:<9} {:<8} {:<9} {:<11} {:<6}",
+                it.name, state, it.mode, it.gpu, it.resolution, it.adb_port
+            );
+        }
+        println!("\nRun an instance with: droid run <name>");
+        return Ok(());
+    }
+
+    let isos = discover_isos(paths);
+    if json {
+        return print_json(&serde_json::json!({
+            "ok": true,
+            "instances": [],
+            "detected_isos": isos,
+            "guide": BLISS_SETUP_GUIDE,
+        }));
+    }
+
+    if let Some(iso) = isos.first() {
+        println!("No droid instances configured yet.");
+        println!("Detected image: {}", iso.display());
+        println!("\nCreate and launch your default instance:");
+        println!("  droid install main --iso {}", iso.display());
+        println!("  droid run main");
+        println!("\nOr via Make:");
+        println!("  make run ARGS=\"install main\"");
+        println!("  make run");
+    } else {
+        print!("{BLISS_SETUP_GUIDE}");
+    }
     Ok(())
 }
 

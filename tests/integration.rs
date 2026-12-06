@@ -144,7 +144,20 @@ fn cli_smoke_version_guide_list_and_profile_init() {
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
     let ver_str = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_str.contains("0.1.0"), "unexpected version: {ver_str}");
+    assert!(
+        ver_str.contains(env!("CARGO_PKG_VERSION")),
+        "unexpected version: {ver_str}"
+    );
+
+    // Bare `droid` with no configured instances exits 0 cleanly with quickstart/guide output.
+    let bare = Command::new(bin)
+        .args(["--root", tmp.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(bare.status.success());
+    let bare_json: serde_json::Value = serde_json::from_slice(&bare.stdout).unwrap();
+    assert_eq!(bare_json["ok"], true);
+    assert_eq!(bare_json["instances"].as_array().unwrap().len(), 0);
 
     let guide = Command::new(bin)
         .args([

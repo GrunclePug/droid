@@ -322,6 +322,26 @@ pub fn live_status(paths: &AppPaths, name: &str) -> Option<LiveStatus> {
     }
 }
 
+/// Discover `.iso` files present in `$XDG_DATA_HOME/droid/images/`, sorted by path.
+pub fn discover_isos(paths: &AppPaths) -> Vec<PathBuf> {
+    let dir = paths.images_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut isos: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+        })
+        .collect();
+    isos.sort();
+    isos
+}
+
 /// List all configured instances with live runtime state.
 pub fn list_instances(paths: &AppPaths) -> Result<Vec<InstanceSummary>> {
     let dir = paths.instances_dir();
