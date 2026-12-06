@@ -1,0 +1,1367 @@
+//! Wayland viewer with zero-copy DMA-BUF scanout, SHM fallback, stacked HUD subsurface,
+//! pure-Rust XKB (`kbvm`), pointer-lock FPS mouse-look, and clipboard sync.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use kbvm::lookup::LookupTable;
+use kbvm::xkb::Context as XkbContext;
+use kbvm::xkb::diagnostic::WriteToLog;
+use kbvm::{Components, Keycode};
+use log::{debug, info, warn};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
+use smithay_client_toolkit::data_device_manager::data_source::{
+    CopyPasteSource, DataSourceHandler,
+};
+use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::dmabuf::{DmabufFeedback, DmabufHandler, DmabufState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer_constraints::{
+    PointerConstraintsHandler, PointerConstraintsState,
+};
+use smithay_client_toolkit::seat::relative_pointer::{
+    RelativeMotionEvent, RelativePointerHandler, RelativePointerState,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::window::{
+    Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::subcompositor::SubcompositorState;
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_keyboard::KeyState;
+use wayland_client::protocol::{
+    wl_buffer, wl_data_device, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region,
+    wl_seat, wl_shm, wl_subsurface, wl_surface,
+};
+use wayland_client::{Connection, QueueHandle, WEnum};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+use crate::config::DisplayMode;
+use crate::dbus_client::{
+    DisplayCommand, DmaBufScanout, PIXMAN_X8R8G8B8, QemuDisplayClient, ScanoutEvent, ShmFramebuffer,
+};
+use crate::hud::render_hud;
+use crate::input::{GuestAction, HostEvent, InputEngine, window_to_guest_norm};
+use crate::instance::{live_status, load_instance};
+use crate::ipc::{IpcRequest, send_request};
+use crate::keymap::{MouseButton, TouchProfile};
+use crate::paths::AppPaths;
+
+/// Configuration options for launching the Wayland viewer.
+#[derive(Debug, Clone, Default)]
+pub struct ViewerOptions {
+    /// Optional touch-mapper profile path (or profile name in `$XDG_CONFIG_HOME/droid/profiles/`).
+    pub profile: Option<PathBuf>,
+    /// Start with touch-mapper enabled immediately in Normal mode.
+    pub keymap_on: bool,
+    /// Start with coordinate picker enabled.
+    pub picker_on: bool,
+    /// Optional auto-exit timeout in milliseconds (used by headless verification tests).
+    pub exit_after_ms: Option<u64>,
+    /// Optional scripted host input events to replay after the window maps (for tests).
+    pub scripted_events: Vec<HostEvent>,
+}
+
+/// Attach the Wayland viewer to an already-running instance.
+pub fn attach_viewer(paths: &AppPaths, name: &str, options: ViewerOptions) -> Result<()> {
+    let config = load_instance(paths, name)?;
+    let status = live_status(paths, name).with_context(|| {
+        format!("instance {name:?} is not running (start it with `droid start {name}`)")
+    })?;
+
+    let profile =
+        load_profile_for_viewer(paths, options.profile.as_deref(), config.profile.as_deref())?;
+    let dbus_client =
+        QemuDisplayClient::connect(&status.dbus_addr, 0, true, Duration::from_secs(10))
+            .context("connect Wayland viewer to QEMU D-Bus display")?;
+
+    let (gw, gh) = dbus_client.initial_size();
+    let control_sock = paths.control_socket(name);
+    let title = format!("droid - {name}");
+
+    run_wayland_loop(
+        &title,
+        gw.max(config.width),
+        gh.max(config.height),
+        status.mode,
+        Some(dbus_client),
+        Some(control_sock),
+        Some(profile),
+        options,
+    )
+}
+
+/// Launch a standalone SHM demo viewer (no VM required) for headless `cage` + `grim` verification
+/// of Wayland presentation, HUD subsurface compositing, keymap hints, and coordinate picker.
+pub fn run_demo_viewer(
+    width: u32,
+    height: u32,
+    mode: DisplayMode,
+    options: ViewerOptions,
+) -> Result<()> {
+    let profile = if let Some(path) = options.profile.as_deref() {
+        TouchProfile::load(path)?
+    } else {
+        TouchProfile::default_fps_profile()
+    };
+    run_wayland_loop(
+        "droid - demo",
+        width,
+        height,
+        mode,
+        None,
+        None,
+        Some(profile),
+        options,
+    )
+}
+
+fn load_profile_for_viewer(
+    paths: &AppPaths,
+    cli_override: Option<&std::path::Path>,
+    instance_default: Option<&str>,
+) -> Result<TouchProfile> {
+    if let Some(p) = cli_override {
+        if p.is_file() {
+            return TouchProfile::load(p);
+        }
+        let by_name = paths.profiles_dir().join(format!("{}.toml", p.display()));
+        if by_name.is_file() {
+            return TouchProfile::load(&by_name);
+        }
+        bail!(
+            "touch profile not found at {} or {}",
+            p.display(),
+            by_name.display()
+        );
+    }
+    if let Some(name) = instance_default {
+        let p = PathBuf::from(name);
+        if p.is_file() {
+            return TouchProfile::load(&p);
+        }
+        let by_name = paths.profiles_dir().join(format!("{name}.toml"));
+        if by_name.is_file() {
+            return TouchProfile::load(&by_name);
+        }
+    }
+    Ok(TouchProfile::default_fps_profile())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Wayland viewer entrypoint wires display source, control socket, profile, and options"
+)]
+fn run_wayland_loop(
+    title: &str,
+    initial_w: u32,
+    initial_h: u32,
+    initial_mode: DisplayMode,
+    dbus_client: Option<QemuDisplayClient>,
+    control_sock: Option<PathBuf>,
+    profile: Option<TouchProfile>,
+    options: ViewerOptions,
+) -> Result<()> {
+    let conn = Connection::connect_to_env().context("connect to Wayland display")?;
+    let (globals, mut event_queue) =
+        registry_queue_init::<ViewerApp>(&conn).context("init Wayland registry")?;
+    let qh = event_queue.handle();
+
+    let registry_state = RegistryState::new(&globals);
+    let compositor = CompositorState::bind(&globals, &qh).context("bind wl_compositor")?;
+    let subcompositor =
+        SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok();
+    let xdg_shell = XdgShell::bind(&globals, &qh).context("bind xdg_wm_base")?;
+    let shm = Shm::bind(&globals, &qh).context("bind wl_shm")?;
+    let output_state = OutputState::new(&globals, &qh);
+    let seat_state = SeatState::new(&globals, &qh);
+    let dmabuf_state = DmabufState::new(&globals, &qh);
+    let pointer_constraints = PointerConstraintsState::bind(&globals, &qh);
+    let relative_pointer_state = RelativePointerState::bind(&globals, &qh);
+    let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+    let viewporter = globals
+        .bind::<wp_viewporter::WpViewporter, _, _>(&qh, 1..=1, NoopDispatch)
+        .ok();
+
+    let main_surface = compositor.create_surface(&qh);
+    let window = xdg_shell.create_window(main_surface, WindowDecorations::RequestServer, &qh);
+    window.set_title(title);
+    window.set_app_id("droid");
+    window.set_min_size(Some((320, 240)));
+
+    let main_viewport = viewporter
+        .as_ref()
+        .map(|vp| vp.get_viewport(window.wl_surface(), &qh, NoopDispatch));
+
+    // Stacked HUD overlay subsurface with empty input region so pointer clicks pass straight through.
+    let (hud_subsurface, hud_surface) = if let Some(sub) = &subcompositor {
+        let (sub_surf, wl_surf) = sub.create_subsurface(window.wl_surface().clone(), &qh);
+        sub_surf.place_above(window.wl_surface());
+        sub_surf.set_desync();
+        let empty_region = compositor.wl_compositor().create_region(&qh, NoopDispatch);
+        wl_surf.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+        (Some(sub_surf), Some(wl_surf))
+    } else {
+        (None, None)
+    };
+
+    window.commit();
+
+    let main_pool = SlotPool::new((initial_w * initial_h * 4) as usize, &shm)
+        .context("create main wl_shm pool")?;
+    let hud_pool = SlotPool::new((initial_w * initial_h * 4) as usize, &shm)
+        .context("create HUD wl_shm pool")?;
+
+    let mut input = InputEngine::new(initial_w, initial_h, initial_mode);
+    if let Some(prof) = &profile {
+        let _ = input.load_profile(prof);
+    }
+    if options.keymap_on {
+        let _ = input.set_keymap_enabled(true);
+    }
+
+    let mut shm_fb = ShmFramebuffer::default();
+    if dbus_client.is_none() {
+        // Populate crisp synthetic Android-style demo frame when running in demo/headless mode.
+        populate_demo_frame(&mut shm_fb, initial_w, initial_h);
+    }
+
+    let mut app = ViewerApp {
+        registry_state,
+        output_state,
+        seat_state,
+        shm,
+        dmabuf_state,
+        pointer_constraints,
+        relative_pointer_state,
+        data_device_manager,
+        window,
+        main_viewport,
+        hud_subsurface,
+        hud_surface,
+        main_pool,
+        hud_pool,
+        active_dmabuf_buf: None,
+        active_shm_buf: None,
+        active_hud_buf: None,
+        dmabuf_y0_top: true,
+        configured: false,
+        closed: false,
+        win_w: initial_w,
+        win_h: initial_h,
+        guest_w: initial_w,
+        guest_h: initial_h,
+        shm_fb,
+        shm_dirty: dbus_client.is_none(),
+        hud_dirty: true,
+        dbus_cmd: dbus_client.as_ref().map(QemuDisplayClient::command_sender),
+        dbus_client,
+        control_sock,
+        profile,
+        input,
+        pointer: None,
+        relative_pointer: None,
+        locked_pointer: None,
+        keyboard: None,
+        kbvm_table: None,
+        kbvm_components: Components::default(),
+        data_device: None,
+        clipboard_source: None,
+        clipboard_text: String::new(),
+        last_input_serial: 0,
+    };
+
+    if options.picker_on {
+        let _ = app.input.handle_event(HostEvent::Key {
+            evdev: 29,
+            pressed: true,
+        });
+        let _ = app.input.handle_event(HostEvent::Key {
+            evdev: 42,
+            pressed: true,
+        });
+        let _ = app.input.handle_event(HostEvent::Key {
+            evdev: 25,
+            pressed: true,
+        });
+        for k in [29, 42, 25] {
+            let _ = app.input.handle_event(HostEvent::Key {
+                evdev: k,
+                pressed: false,
+            });
+        }
+        app.hud_dirty = true;
+    }
+
+    // Complete initial Wayland configure roundtrip.
+    event_queue
+        .roundtrip(&mut app)
+        .context("initial Wayland roundtrip")?;
+
+    let start_time = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut scripted = Some(options.scripted_events);
+
+    while !app.closed {
+        if let Some(limit_ms) = options.exit_after_ms
+            && start_time.elapsed() >= Duration::from_millis(limit_ms)
+        {
+            break;
+        }
+
+        // Dispatch Wayland events without blocking D-Bus frame updates.
+        event_queue
+            .dispatch_pending(&mut app)
+            .context("dispatch Wayland queue")?;
+        let _ = conn.flush();
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        event_queue
+            .dispatch_pending(&mut app)
+            .context("dispatch Wayland queue after read")?;
+
+        // Replay scripted test events once the window is configured.
+        if app.configured
+            && let Some(events) = scripted.take()
+        {
+            for ev in events {
+                app.process_host_event(ev, &qh);
+            }
+        }
+
+        // Drain incoming QEMU D-Bus scanout & clipboard events.
+        app.drain_dbus_events(&qh);
+
+        // Tick time-based touch gestures (swipes, taps, pinches) at ~120 Hz.
+        let now = Instant::now();
+        let dt_ms = u32::try_from(now.duration_since(last_tick).as_millis()).unwrap_or(16);
+        if dt_ms >= 8 {
+            last_tick = now;
+            app.process_host_event(HostEvent::Tick { dt_ms }, &qh);
+        }
+
+        // Present pending SHM or HUD updates once configured.
+        if app.configured {
+            if app.shm_dirty && app.active_dmabuf_buf.is_none() {
+                app.present_shm_frame();
+            }
+            if app.hud_dirty {
+                app.present_hud_overlay();
+            }
+        }
+
+        let _ = conn.flush();
+        thread::sleep(Duration::from_millis(4));
+    }
+
+    Ok(())
+}
+
+fn populate_demo_frame(fb: &mut ShmFramebuffer, width: u32, height: u32) {
+    let mut raw = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let off = ((y * width + x) * 4) as usize;
+            // Subtle slate-blue gradient backdrop with a crisp center grid for visual verification.
+            let r = 18u8.saturating_add(((x * 24) / width.max(1)) as u8);
+            let g = 24u8.saturating_add(((y * 28) / height.max(1)) as u8);
+            let b = 36u8.saturating_add((((x + y) * 32) / (width + height).max(1)) as u8);
+            let grid = x % 64 == 0 || y % 64 == 0;
+            raw[off] = if grid { b.saturating_add(16) } else { b };
+            raw[off + 1] = if grid { g.saturating_add(14) } else { g };
+            raw[off + 2] = if grid { r.saturating_add(12) } else { r };
+            raw[off + 3] = 0xff;
+        }
+    }
+    fb.apply_scanout(width, height, width * 4, PIXMAN_X8R8G8B8, &raw);
+}
+
+struct ViewerApp {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    dmabuf_state: DmabufState,
+    pointer_constraints: PointerConstraintsState,
+    relative_pointer_state: RelativePointerState,
+    data_device_manager: Option<DataDeviceManagerState>,
+
+    window: Window,
+    main_viewport: Option<wp_viewport::WpViewport>,
+    hud_subsurface: Option<wl_subsurface::WlSubsurface>,
+    hud_surface: Option<wl_surface::WlSurface>,
+    main_pool: SlotPool,
+    hud_pool: SlotPool,
+
+    active_dmabuf_buf: Option<wl_buffer::WlBuffer>,
+    active_shm_buf: Option<Buffer>,
+    active_hud_buf: Option<Buffer>,
+    dmabuf_y0_top: bool,
+
+    configured: bool,
+    closed: bool,
+    win_w: u32,
+    win_h: u32,
+    guest_w: u32,
+    guest_h: u32,
+
+    shm_fb: ShmFramebuffer,
+    shm_dirty: bool,
+    hud_dirty: bool,
+
+    dbus_client: Option<QemuDisplayClient>,
+    dbus_cmd: Option<Sender<DisplayCommand>>,
+    control_sock: Option<PathBuf>,
+    profile: Option<TouchProfile>,
+    input: InputEngine,
+
+    pointer: Option<wl_pointer::WlPointer>,
+    relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
+    locked_pointer: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    kbvm_table: Option<LookupTable>,
+    kbvm_components: Components,
+
+    data_device: Option<DataDevice>,
+    clipboard_source: Option<CopyPasteSource>,
+    clipboard_text: String,
+    last_input_serial: u32,
+}
+
+impl ViewerApp {
+    fn drain_dbus_events(&mut self, qh: &QueueHandle<Self>) {
+        let mut events = Vec::new();
+        if let Some(client) = &self.dbus_client {
+            while let Some(ev) = client.try_recv_event() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                ScanoutEvent::ShmScanout {
+                    width,
+                    height,
+                    stride,
+                    pixman_format,
+                    data,
+                } => {
+                    if let Some(buf) = self.active_dmabuf_buf.take() {
+                        buf.destroy();
+                    }
+                    self.guest_w = width.max(1);
+                    self.guest_h = height.max(1);
+                    self.input.set_dimensions(self.guest_w, self.guest_h);
+                    self.shm_fb
+                        .apply_scanout(width, height, stride, pixman_format, &data);
+                    self.shm_dirty = true;
+                }
+                ScanoutEvent::ShmUpdate {
+                    x,
+                    y,
+                    width,
+                    height,
+                    stride,
+                    pixman_format,
+                    data,
+                } => {
+                    self.shm_fb
+                        .apply_update(x, y, width, height, stride, pixman_format, &data);
+                    self.shm_dirty = true;
+                }
+                ScanoutEvent::DmaBufScanout(scanout) => {
+                    self.attach_dmabuf(scanout, qh);
+                }
+                ScanoutEvent::DmaBufUpdate {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if self.configured
+                        && let Some(buf) = &self.active_dmabuf_buf
+                    {
+                        let surf = self.window.wl_surface();
+                        surf.attach(Some(buf), 0, 0);
+                        surf.damage_buffer(x, y, width, height);
+                        self.update_main_viewport();
+                        surf.commit();
+                    }
+                }
+                ScanoutEvent::ClipboardText(text) => {
+                    self.set_host_clipboard(text, qh);
+                }
+                ScanoutEvent::Disabled | ScanoutEvent::CursorDefine { .. } => {}
+            }
+        }
+    }
+
+    fn attach_dmabuf(&mut self, scanout: DmaBufScanout, qh: &QueueHandle<Self>) {
+        if scanout.planes.is_empty() || scanout.width == 0 || scanout.height == 0 {
+            return;
+        }
+        let Ok(params) = self.dmabuf_state.create_params(qh) else {
+            warn!("compositor does not expose zwp_linux_dmabuf_v1; waiting for SHM scanout");
+            return;
+        };
+        for (idx, plane) in scanout.planes.iter().enumerate() {
+            let Ok(plane_idx) = u32::try_from(idx) else {
+                break;
+            };
+            params.add(
+                plane.fd.as_fd(),
+                plane_idx,
+                plane.offset,
+                plane.stride,
+                scanout.modifier,
+            );
+        }
+        let flags = if scanout.y0_top {
+            zwp_linux_buffer_params_v1::Flags::empty()
+        } else {
+            zwp_linux_buffer_params_v1::Flags::YInvert
+        };
+        let bw = i32::try_from(scanout.backing_width.max(scanout.width)).unwrap_or(1);
+        let bh = i32::try_from(scanout.backing_height.max(scanout.height)).unwrap_or(1);
+        let (buf, _params_obj) = params.create_immed(bw, bh, scanout.fourcc, flags, qh);
+
+        if let Some(old) = self.active_dmabuf_buf.replace(buf) {
+            old.destroy();
+        }
+        self.dmabuf_y0_top = scanout.y0_top;
+        self.guest_w = scanout.width;
+        self.guest_h = scanout.height;
+        self.input.set_dimensions(self.guest_w, self.guest_h);
+
+        if self.configured
+            && let Some(buf) = &self.active_dmabuf_buf
+        {
+            let surf = self.window.wl_surface();
+            surf.attach(Some(buf), 0, 0);
+            surf.damage_buffer(0, 0, bw, bh);
+            self.update_main_viewport();
+            surf.commit();
+        }
+    }
+
+    fn update_main_viewport(&self) {
+        if let Some(vp) = &self.main_viewport {
+            let w = i32::try_from(self.win_w.max(1)).unwrap_or(1);
+            let h = i32::try_from(self.win_h.max(1)).unwrap_or(1);
+            vp.set_destination(w, h);
+        }
+    }
+
+    fn present_shm_frame(&mut self) {
+        let w = self.shm_fb.width;
+        let h = self.shm_fb.height;
+        if w == 0 || h == 0 || self.shm_fb.argb.is_empty() {
+            return;
+        }
+        let stride = i32::try_from(w * 4).unwrap_or(0);
+        let iw = i32::try_from(w).unwrap_or(0);
+        let ih = i32::try_from(h).unwrap_or(0);
+
+        match self
+            .main_pool
+            .create_buffer(iw, ih, stride, wl_shm::Format::Xrgb8888)
+        {
+            Ok((buffer, canvas)) => {
+                let copy_len = canvas.len().min(self.shm_fb.argb.len());
+                canvas[..copy_len].copy_from_slice(&self.shm_fb.argb[..copy_len]);
+                let surf = self.window.wl_surface();
+                if let Err(err) = buffer.attach_to(surf) {
+                    warn!("attach SHM buffer failed: {err}");
+                    return;
+                }
+                surf.damage_buffer(0, 0, iw, ih);
+                self.update_main_viewport();
+                surf.commit();
+                self.active_shm_buf = Some(buffer);
+                self.shm_dirty = false;
+            }
+            Err(err) => warn!("allocate main SHM buffer ({w}x{h}) failed: {err}"),
+        }
+    }
+
+    fn present_hud_overlay(&mut self) {
+        let Some(hud_surf) = self.hud_surface.clone() else {
+            self.hud_dirty = false;
+            return;
+        };
+        let w = self.win_w.max(1);
+        let h = self.win_h.max(1);
+        let hud_state = self.input.hud_state();
+        let canvas = render_hud(w, h, &hud_state, self.profile.as_ref());
+        let iw = i32::try_from(w).unwrap_or(1);
+        let ih = i32::try_from(h).unwrap_or(1);
+        let stride = i32::try_from(w * 4).unwrap_or(4);
+
+        match self
+            .hud_pool
+            .create_buffer(iw, ih, stride, wl_shm::Format::Argb8888)
+        {
+            Ok((buffer, dst)) => {
+                let src = canvas.as_argb_bytes();
+                let copy_len = dst.len().min(src.len());
+                dst[..copy_len].copy_from_slice(&src[..copy_len]);
+                if let Some(sub) = &self.hud_subsurface {
+                    sub.set_position(0, 0);
+                }
+                if let Err(err) = buffer.attach_to(&hud_surf) {
+                    warn!("attach HUD subsurface buffer failed: {err}");
+                    return;
+                }
+                hud_surf.damage_buffer(0, 0, iw, ih);
+                hud_surf.commit();
+                self.active_hud_buf = Some(buffer);
+                self.hud_dirty = false;
+            }
+            Err(err) => warn!("allocate HUD SHM buffer ({w}x{h}) failed: {err}"),
+        }
+    }
+
+    fn process_host_event(&mut self, event: HostEvent, qh: &QueueHandle<Self>) {
+        let actions = self.input.handle_event(event);
+        for action in actions {
+            match action {
+                GuestAction::Key { qnum, pressed } => {
+                    if let Some(tx) = &self.dbus_cmd {
+                        let _ = tx.send(DisplayCommand::Key { qnum, pressed });
+                    }
+                }
+                GuestAction::MouseAbs { x, y } => {
+                    if let Some(tx) = &self.dbus_cmd {
+                        let _ = tx.send(DisplayCommand::MouseAbs { x, y });
+                    }
+                }
+                GuestAction::MouseButton { button, pressed } => {
+                    if let Some(tx) = &self.dbus_cmd {
+                        let _ = tx.send(DisplayCommand::MouseButton { button, pressed });
+                    }
+                }
+                GuestAction::Touch { kind, slot, x, y } => {
+                    if let Some(tx) = &self.dbus_cmd {
+                        let _ = tx.send(DisplayCommand::Touch { kind, slot, x, y });
+                    }
+                }
+                GuestAction::RequestModeSwitch(mode) => {
+                    info!("switching live display mode to {mode}");
+                    if let Some(sock) = self.control_sock.clone() {
+                        thread::spawn(move || {
+                            if let Err(err) = send_request(
+                                &sock,
+                                &IpcRequest::Mode {
+                                    set: Some(mode),
+                                    toggle: false,
+                                },
+                            ) {
+                                warn!("live mode switch IPC failed: {err:#}");
+                            }
+                        });
+                    }
+                }
+                GuestAction::SetPointerLock(locked) => {
+                    self.set_pointer_lock(locked, qh);
+                }
+                GuestAction::CopyClipboard(text) => {
+                    info!("copied picked coordinates to clipboard: {text}");
+                    self.set_host_clipboard(text, qh);
+                }
+                GuestAction::HudDirty => {
+                    self.hud_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn set_pointer_lock(&mut self, lock: bool, qh: &QueueHandle<Self>) {
+        if lock {
+            if self.locked_pointer.is_some() {
+                return;
+            }
+            if let Some(ptr) = &self.pointer {
+                match self.pointer_constraints.lock_pointer(
+                    self.window.wl_surface(),
+                    ptr,
+                    None,
+                    zwp_pointer_constraints_v1::Lifetime::Persistent,
+                    qh,
+                ) {
+                    Ok(locked) => self.locked_pointer = Some(locked),
+                    Err(err) => warn!("pointer lock unavailable: {err}"),
+                }
+            }
+        } else if let Some(locked) = self.locked_pointer.take() {
+            locked.destroy();
+        }
+    }
+
+    fn set_host_clipboard(&mut self, text: String, qh: &QueueHandle<Self>) {
+        self.clipboard_text = text;
+        if let (Some(mgr), Some(dev)) = (&self.data_device_manager, &self.data_device) {
+            let source =
+                mgr.create_copy_paste_source(qh, ["text/plain;charset=utf-8", "text/plain"]);
+            source.set_selection(dev, self.last_input_serial);
+            self.clipboard_source = Some(source);
+        }
+    }
+}
+
+impl CompositorHandler for ViewerApp {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_factor: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for ViewerApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl WindowHandler for ViewerApp {
+    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _window: &Window) {
+        self.closed = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _window: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        if let Some(w) = configure.new_size.0 {
+            self.win_w = w.get();
+        }
+        if let Some(h) = configure.new_size.1 {
+            self.win_h = h.get();
+        }
+        self.configured = true;
+        self.hud_dirty = true;
+        if self.active_dmabuf_buf.is_none() {
+            self.shm_dirty = true;
+        } else {
+            self.update_main_viewport();
+            self.window.commit();
+        }
+    }
+}
+
+impl ShmHandler for ViewerApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl DmabufHandler for ViewerApp {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_feedback(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _proxy: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        _feedback: DmabufFeedback,
+    ) {
+    }
+
+    fn created(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        buffer: wl_buffer::WlBuffer,
+    ) {
+        if let Some(old) = self.active_dmabuf_buf.replace(buffer) {
+            old.destroy();
+        }
+    }
+
+    fn failed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+    ) {
+        warn!("compositor rejected DMA-BUF import");
+    }
+
+    fn released(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _buffer: &wl_buffer::WlBuffer,
+    ) {
+    }
+}
+
+impl SeatHandler for ViewerApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.data_device.is_none()
+            && let Some(mgr) = &self.data_device_manager
+        {
+            self.data_device = Some(mgr.get_data_device(qh, &seat));
+        }
+    }
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Keyboard if self.keyboard.is_none() => {
+                self.keyboard = Some(seat.get_keyboard(qh, KbdDispatch));
+            }
+            Capability::Pointer if self.pointer.is_none() => {
+                if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                    if let Ok(rel) = self.relative_pointer_state.get_relative_pointer(&ptr, qh) {
+                        self.relative_pointer = Some(rel);
+                    }
+                    self.pointer = Some(ptr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        match capability {
+            Capability::Keyboard => {
+                if let Some(kbd) = self.keyboard.take() {
+                    kbd.release();
+                }
+            }
+            Capability::Pointer => {
+                if let Some(lock) = self.locked_pointer.take() {
+                    lock.destroy();
+                }
+                if let Some(rel) = self.relative_pointer.take() {
+                    rel.destroy();
+                }
+                if let Some(ptr) = self.pointer.take() {
+                    ptr.release();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl PointerHandler for ViewerApp {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for ev in events {
+            match ev.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.last_input_serial = serial;
+                    let (nx, ny) = window_to_guest_norm(
+                        ev.position.0,
+                        ev.position.1,
+                        self.win_w,
+                        self.win_h,
+                        self.guest_w,
+                        self.guest_h,
+                    );
+                    self.process_host_event(HostEvent::PointerAbs { x: nx, y: ny }, qh);
+                }
+                PointerEventKind::Motion { .. } => {
+                    let (nx, ny) = window_to_guest_norm(
+                        ev.position.0,
+                        ev.position.1,
+                        self.win_w,
+                        self.win_h,
+                        self.guest_w,
+                        self.guest_h,
+                    );
+                    self.process_host_event(HostEvent::PointerAbs { x: nx, y: ny }, qh);
+                }
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.last_input_serial = serial;
+                    if let Some(btn) = MouseButton::from_evdev(button) {
+                        self.process_host_event(
+                            HostEvent::PointerButton {
+                                button: btn,
+                                pressed: true,
+                            },
+                            qh,
+                        );
+                    }
+                }
+                PointerEventKind::Release { button, serial, .. } => {
+                    self.last_input_serial = serial;
+                    if let Some(btn) = MouseButton::from_evdev(button) {
+                        self.process_host_event(
+                            HostEvent::PointerButton {
+                                button: btn,
+                                pressed: false,
+                            },
+                            qh,
+                        );
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let delta = if vertical.discrete != 0 {
+                        -f64::from(vertical.discrete)
+                    } else if vertical.absolute.abs() > f64::EPSILON {
+                        -vertical.absolute
+                    } else {
+                        0.0
+                    };
+                    if delta != 0.0 {
+                        self.process_host_event(HostEvent::PointerScroll { delta_y: delta }, qh);
+                    }
+                }
+                PointerEventKind::Leave { .. } => {}
+            }
+        }
+    }
+}
+
+impl PointerConstraintsHandler for ViewerApp {
+    fn confined(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _confined_pointer: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+    }
+
+    fn unconfined(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _confined_pointer: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+    }
+
+    fn locked(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _locked_pointer: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+        debug!("Wayland pointer lock engaged");
+    }
+
+    fn unlocked(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _locked_pointer: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        _surface: &wl_surface::WlSurface,
+        _pointer: &wl_pointer::WlPointer,
+    ) {
+        debug!("Wayland pointer lock released");
+    }
+}
+
+impl RelativePointerHandler for ViewerApp {
+    fn relative_pointer_motion(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _relative_pointer: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        _pointer: &wl_pointer::WlPointer,
+        event: RelativeMotionEvent,
+    ) {
+        self.process_host_event(
+            HostEvent::PointerRel {
+                dx: event.delta_unaccel.0,
+                dy: event.delta_unaccel.1,
+            },
+            qh,
+        );
+    }
+}
+
+impl DataDeviceHandler for ViewerApp {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &wl_data_device::WlDataDevice,
+        _x: f64,
+        _y: f64,
+        _wl_surface: &wl_surface::WlSurface,
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &wl_data_device::WlDataDevice,
+    ) {
+    }
+
+    fn motion(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &wl_data_device::WlDataDevice,
+        _x: f64,
+        _y: f64,
+    ) {
+    }
+
+    fn selection(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &wl_data_device::WlDataDevice,
+    ) {
+        let Some(dev) = &self.data_device else {
+            return;
+        };
+        let Some(offer) = dev.data().selection_offer() else {
+            return;
+        };
+        let mime = if offer.with_mime_types(|m| m.iter().any(|t| t == "text/plain;charset=utf-8")) {
+            "text/plain;charset=utf-8"
+        } else if offer.with_mime_types(|m| m.iter().any(|t| t == "text/plain")) {
+            "text/plain"
+        } else {
+            return;
+        };
+        if let Ok(mut pipe) = offer.receive(mime.to_string())
+            && let Some(tx) = self.dbus_cmd.clone()
+        {
+            thread::spawn(move || {
+                let mut buf = String::new();
+                if pipe.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                    let _ = tx.send(DisplayCommand::SetClipboardText(buf));
+                }
+            });
+        }
+    }
+
+    fn drop_performed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &wl_data_device::WlDataDevice,
+    ) {
+    }
+}
+
+impl DataOfferHandler for ViewerApp {
+    fn source_actions(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _offer: &mut DragOffer,
+        _actions: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _offer: &mut DragOffer,
+        _actions: DndAction,
+    ) {
+    }
+}
+
+impl DataSourceHandler for ViewerApp {
+    fn accept_mime(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _source: &wl_data_source::WlDataSource,
+        _mime: Option<String>,
+    ) {
+    }
+
+    fn send_request(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _source: &wl_data_source::WlDataSource,
+        _mime: String,
+        mut fd: WritePipe,
+    ) {
+        let _ = fd.write_all(self.clipboard_text.as_bytes());
+    }
+
+    fn cancelled(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _source: &wl_data_source::WlDataSource,
+    ) {
+        self.clipboard_source = None;
+    }
+
+    fn dnd_dropped(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _source: &wl_data_source::WlDataSource,
+    ) {
+    }
+
+    fn dnd_finished(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _source: &wl_data_source::WlDataSource,
+    ) {
+    }
+
+    fn action(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _source: &wl_data_source::WlDataSource,
+        _action: DndAction,
+    ) {
+    }
+}
+
+struct KbdDispatch;
+struct NoopDispatch;
+
+impl Dispatch2<wl_keyboard::WlKeyboard, ViewerApp> for KbdDispatch {
+    fn event(
+        &self,
+        state: &mut ViewerApp,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<ViewerApp>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
+                    let mut file = File::from(fd);
+                    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+                    if file.read_to_end(&mut bytes).is_ok() {
+                        // Trim trailing NUL terminator if present in the Wayland keymap buffer.
+                        while bytes.last() == Some(&0) {
+                            bytes.pop();
+                        }
+                        let ctx = XkbContext::default();
+                        match ctx.keymap_from_bytes(WriteToLog, None, &bytes) {
+                            Ok(keymap) => {
+                                state.kbvm_table = Some(keymap.to_builder().build_lookup_table());
+                            }
+                            Err(err) => debug!("kbvm failed to parse compositor keymap: {err}"),
+                        }
+                    }
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state.kbvm_components.mods_pressed = kbvm::ModifierMask(mods_depressed);
+                state.kbvm_components.mods_latched = kbvm::ModifierMask(mods_latched);
+                state.kbvm_components.mods_locked = kbvm::ModifierMask(mods_locked);
+                state.kbvm_components.group_locked = kbvm::GroupIndex(group);
+                state.kbvm_components.update_effective();
+            }
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => {
+                state.last_input_serial = serial;
+                let pressed = matches!(key_state, WEnum::Value(KeyState::Pressed));
+                if let Some(table) = &state.kbvm_table {
+                    let xkb_kc = Keycode::from_evdev(key);
+                    let _lookup = table.lookup(
+                        state.kbvm_components.group,
+                        state.kbvm_components.mods,
+                        xkb_kc,
+                    );
+                }
+                state.process_host_event(
+                    HostEvent::Key {
+                        evdev: key,
+                        pressed,
+                    },
+                    qh,
+                );
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.process_host_event(HostEvent::FocusLost, qh);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<wl_region::WlRegion, ViewerApp> for NoopDispatch {
+    fn event(
+        &self,
+        _state: &mut ViewerApp,
+        _proxy: &wl_region::WlRegion,
+        _event: wl_region::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ViewerApp>,
+    ) {
+    }
+}
+
+impl Dispatch2<wp_viewporter::WpViewporter, ViewerApp> for NoopDispatch {
+    fn event(
+        &self,
+        _state: &mut ViewerApp,
+        _proxy: &wp_viewporter::WpViewporter,
+        _event: wp_viewporter::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ViewerApp>,
+    ) {
+    }
+}
+
+impl Dispatch2<wp_viewport::WpViewport, ViewerApp> for NoopDispatch {
+    fn event(
+        &self,
+        _state: &mut ViewerApp,
+        _proxy: &wp_viewport::WpViewport,
+        _event: wp_viewport::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ViewerApp>,
+    ) {
+    }
+}
+
+delegate_registry!(ViewerApp);
+
+impl ProvidesRegistryState for ViewerApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState,];
+}
+
+delegate_dispatch2!(ViewerApp);
