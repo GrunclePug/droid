@@ -2,8 +2,9 @@
 //! pure-Rust XKB (`kbvm`), pointer-lock FPS mouse-look, and clipboard sync.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -43,6 +44,7 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_keyboard::KeyState;
@@ -50,7 +52,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_data_device, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region,
     wl_seat, wl_shm, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, QueueHandle, WEnum};
+use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1,
 };
@@ -296,8 +298,11 @@ fn run_wayland_loop(
         active_dmabuf_buf: None,
         active_shm_buf: None,
         active_hud_buf: None,
+        pending_dmabufs: Vec::new(),
+        dmabuf_seq: 0,
         dmabuf_crop: None,
-        dmabuf_y0_top: true,
+        dmabuf_y0_top: false,
+        last_dmabuf_sig: None,
         configured: false,
         closed: false,
         win_w: initial_w,
@@ -306,6 +311,7 @@ fn run_wayland_loop(
         guest_h: initial_h,
         shm_fb,
         backdrop_dirty: true,
+        dmabuf_dirty: false,
         shm_dirty: dbus_client.is_none(),
         hud_dirty: true,
         dbus_cmd: dbus_client.as_ref().map(QemuDisplayClient::command_sender),
@@ -367,10 +373,8 @@ fn run_wayland_loop(
         event_queue
             .dispatch_pending(&mut app)
             .context("dispatch Wayland queue")?;
-        let _ = conn.flush();
-        if let Some(guard) = conn.prepare_read() {
-            let _ = guard.read();
-        }
+        flush_wayland(&conn)?;
+        read_wayland_nonblocking(&conn)?;
         event_queue
             .dispatch_pending(&mut app)
             .context("dispatch Wayland queue after read")?;
@@ -395,10 +399,13 @@ fn run_wayland_loop(
             app.process_host_event(HostEvent::Tick { dt_ms }, &qh);
         }
 
-        // Present pending backdrop, SHM, or HUD updates once configured.
+        // Present pending backdrop, DMA-BUF, SHM, or HUD updates once configured.
         if app.configured {
             if app.backdrop_dirty {
                 app.present_backdrop();
+            }
+            if app.dmabuf_dirty && app.active_dmabuf_buf.is_some() {
+                app.present_dmabuf_frame(None, true);
             }
             if app.shm_dirty && app.active_dmabuf_buf.is_none() {
                 app.present_shm_frame();
@@ -408,11 +415,39 @@ fn run_wayland_loop(
             }
         }
 
-        let _ = conn.flush();
+        flush_wayland(&conn)?;
         thread::sleep(Duration::from_millis(4));
     }
 
     Ok(())
+}
+
+fn flush_wayland(conn: &Connection) -> Result<()> {
+    match conn.flush() {
+        Ok(()) => Ok(()),
+        Err(WaylandError::Io(err))
+            if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err).context("Wayland display connection failed while flushing"),
+    }
+}
+
+fn read_wayland_nonblocking(conn: &Connection) -> Result<()> {
+    if let Some(guard) = conn.prepare_read() {
+        match guard.read() {
+            Ok(_) => Ok(()),
+            Err(WaylandError::Io(err))
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err).context("Wayland display connection failed while reading"),
+        }
+    } else {
+        Ok(())
+    }
 }
 
 fn populate_demo_frame(fb: &mut ShmFramebuffer, width: u32, height: u32) {
@@ -432,6 +467,35 @@ fn populate_demo_frame(fb: &mut ShmFramebuffer, width: u32, height: u32) {
         }
     }
     fb.apply_scanout(width, height, width * 4, PIXMAN_X8R8G8B8, &raw);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DmabufSignature {
+    width: u32,
+    height: u32,
+    backing_width: u32,
+    backing_height: u32,
+    x: u32,
+    y: u32,
+    fourcc: u32,
+    modifier: u64,
+    num_planes: usize,
+    y0_top: bool,
+}
+
+struct PendingDmabuf {
+    params_id: ObjectId,
+    seq: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    backing_width: u32,
+    backing_height: u32,
+    fourcc: u32,
+    modifier: u64,
+    num_planes: usize,
+    y0_top: bool,
 }
 
 struct ViewerApp {
@@ -459,8 +523,11 @@ struct ViewerApp {
     active_dmabuf_buf: Option<wl_buffer::WlBuffer>,
     active_shm_buf: Option<Buffer>,
     active_hud_buf: Option<Buffer>,
+    pending_dmabufs: Vec<PendingDmabuf>,
+    dmabuf_seq: u64,
     dmabuf_crop: Option<(u32, u32, u32, u32, u32, u32)>,
     dmabuf_y0_top: bool,
+    last_dmabuf_sig: Option<DmabufSignature>,
 
     configured: bool,
     closed: bool,
@@ -471,6 +538,7 @@ struct ViewerApp {
 
     shm_fb: ShmFramebuffer,
     backdrop_dirty: bool,
+    dmabuf_dirty: bool,
     shm_dirty: bool,
     hud_dirty: bool,
 
@@ -510,10 +578,14 @@ impl ViewerApp {
                     pixman_format,
                     data,
                 } => {
+                    self.dmabuf_seq = self.dmabuf_seq.wrapping_add(1);
                     if let Some(buf) = self.active_dmabuf_buf.take() {
                         buf.destroy();
                     }
+                    self.dmabuf_dirty = false;
                     self.dmabuf_crop = None;
+                    self.dmabuf_y0_top = false;
+                    self.last_dmabuf_sig = None;
                     let dims_changed =
                         self.guest_w != width.max(1) || self.guest_h != height.max(1);
                     self.guest_w = width.max(1);
@@ -549,17 +621,10 @@ impl ViewerApp {
                     width,
                     height,
                 } => {
-                    if self.configured
-                        && let Some(buf) = &self.active_dmabuf_buf
-                    {
-                        let surf = self
-                            .video_surface
-                            .as_ref()
-                            .unwrap_or_else(|| self.window.wl_surface());
-                        surf.attach(Some(buf), 0, 0);
-                        surf.damage_buffer(x, y, width, height);
-                        self.apply_video_viewport();
-                        surf.commit();
+                    if self.configured && self.active_dmabuf_buf.is_some() {
+                        self.present_dmabuf_frame(Some((x, y, width, height)), false);
+                    } else if self.active_dmabuf_buf.is_some() {
+                        self.dmabuf_dirty = true;
                     }
                 }
                 ScanoutEvent::ClipboardText(text) => {
@@ -600,54 +665,113 @@ impl ViewerApp {
                 scanout.modifier,
             );
         }
-        let flags = if scanout.y0_top {
-            zwp_linux_buffer_params_v1::Flags::empty()
-        } else {
-            zwp_linux_buffer_params_v1::Flags::YInvert
-        };
         let bw_u = scanout.backing_width.max(scanout.width);
         let bh_u = scanout.backing_height.max(scanout.height);
         let bw = i32::try_from(bw_u).unwrap_or(1);
         let bh = i32::try_from(bh_u).unwrap_or(1);
-        let (buf, _params_obj) = params.create_immed(bw, bh, scanout.fourcc, flags, qh);
-
-        if let Some(old) = self.active_dmabuf_buf.replace(buf) {
-            old.destroy();
+        let sig = DmabufSignature {
+            width: scanout.width,
+            height: scanout.height,
+            backing_width: bw_u,
+            backing_height: bh_u,
+            x: scanout.x,
+            y: scanout.y,
+            fourcc: scanout.fourcc,
+            modifier: scanout.modifier,
+            num_planes: scanout.planes.len(),
+            y0_top: scanout.y0_top,
+        };
+        if self.last_dmabuf_sig != Some(sig) {
+            debug!(
+                "importing DMA-BUF: {}x{} backing={}x{} crop=({}, {}) fourcc={} mod=0x{:016x} planes={} y0_top={}",
+                scanout.width,
+                scanout.height,
+                bw_u,
+                bh_u,
+                scanout.x,
+                scanout.y,
+                format_fourcc(scanout.fourcc),
+                scanout.modifier,
+                scanout.planes.len(),
+                scanout.y0_top,
+            );
+            self.last_dmabuf_sig = Some(sig);
         }
-        let dims_changed = self.guest_w != scanout.width || self.guest_h != scanout.height;
-        self.dmabuf_y0_top = scanout.y0_top;
-        self.dmabuf_crop = Some((
-            scanout.x,
-            scanout.y,
-            scanout.width,
-            scanout.height,
-            bw_u,
-            bh_u,
-        ));
-        self.guest_w = scanout.width;
-        self.guest_h = scanout.height;
-        self.input.set_dimensions(self.guest_w, self.guest_h);
 
-        if dims_changed {
-            self.backdrop_dirty = true;
-            self.hud_dirty = true;
-        }
+        // Always pass empty flags (`0`) and handle OpenGL bottom-up (`y0_top == true`) scanouts
+        // via `wl_surface::set_buffer_transform(Flipped180)`: wlroots rejects any non-zero
+        // `zwp_linux_buffer_params_v1::Flags` (including `YInvert`). Use async `create` rather
+        // than `create_immed` so compositor rejections deliver a non-fatal `failed` event instead
+        // of killing the Wayland connection with protocol error 7.
+        let params_obj = params.create(
+            bw,
+            bh,
+            scanout.fourcc,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+        );
+        self.dmabuf_seq = self.dmabuf_seq.wrapping_add(1);
+        self.pending_dmabufs.push(PendingDmabuf {
+            params_id: params_obj.id(),
+            seq: self.dmabuf_seq,
+            x: scanout.x,
+            y: scanout.y,
+            width: scanout.width,
+            height: scanout.height,
+            backing_width: bw_u,
+            backing_height: bh_u,
+            fourcc: scanout.fourcc,
+            modifier: scanout.modifier,
+            num_planes: scanout.planes.len(),
+            y0_top: scanout.y0_top,
+        });
+    }
 
-        if self.configured
-            && let Some(buf) = &self.active_dmabuf_buf
-        {
-            let surf = self
-                .video_surface
-                .as_ref()
-                .unwrap_or_else(|| self.window.wl_surface());
-            surf.attach(Some(buf), 0, 0);
-            surf.damage_buffer(0, 0, bw, bh);
-            self.apply_video_viewport();
-            surf.commit();
-            if self.video_surface.is_some() {
-                self.window.commit();
+    fn present_dmabuf_frame(&mut self, damage: Option<(i32, i32, i32, i32)>, commit_parent: bool) {
+        let Some(buf) = &self.active_dmabuf_buf else {
+            self.dmabuf_dirty = false;
+            return;
+        };
+        let (bw, bh) = self
+            .dmabuf_crop
+            .map(|(_, _, _, _, bw, bh)| {
+                (
+                    i32::try_from(bw).unwrap_or(1),
+                    i32::try_from(bh).unwrap_or(1),
+                )
+            })
+            .unwrap_or((
+                i32::try_from(self.guest_w.max(1)).unwrap_or(1),
+                i32::try_from(self.guest_h.max(1)).unwrap_or(1),
+            ));
+        // QEMU's `y0_top` follows `VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP` / OpenGL convention:
+        // `false` = standard DRM/Wayland top-down memory layout (row 0 at top),
+        // `true` = bottom-up memory layout requiring a vertical flip (`Flipped180`) on Wayland.
+        let transform = if self.dmabuf_y0_top {
+            wl_output::Transform::Flipped180
+        } else {
+            wl_output::Transform::Normal
+        };
+        let surf = self
+            .video_surface
+            .as_ref()
+            .unwrap_or_else(|| self.window.wl_surface());
+        surf.set_buffer_transform(transform);
+        surf.attach(Some(buf), 0, 0);
+        match damage {
+            Some((x, y, w, h)) => {
+                let (dx, dy, dw, dh) = dmabuf_damage_rect(x, y, w, h, bh, self.dmabuf_y0_top);
+                surf.damage_buffer(dx, dy, dw, dh);
+            }
+            None => {
+                surf.damage_buffer(0, 0, bw, bh);
             }
         }
+        self.apply_video_viewport();
+        surf.commit();
+        if commit_parent && self.video_surface.is_some() {
+            self.window.commit();
+        }
+        self.dmabuf_dirty = false;
     }
 
     fn apply_video_viewport(&self) {
@@ -658,7 +782,13 @@ impl ViewerApp {
                 if let Some((cx, cy, cw, ch, bw, bh)) = self.dmabuf_crop
                     && (cx != 0 || cy != 0 || cw != bw || ch != bh)
                 {
-                    vp.set_source(f64::from(cx), f64::from(cy), f64::from(cw), f64::from(ch));
+                    let src_y = dmabuf_viewport_source_y(cy, ch, bh, self.dmabuf_y0_top);
+                    vp.set_source(
+                        f64::from(cx),
+                        f64::from(src_y),
+                        f64::from(cw),
+                        f64::from(ch),
+                    );
                 } else {
                     vp.set_source(-1.0, -1.0, -1.0, -1.0);
                 }
@@ -745,6 +875,7 @@ impl ViewerApp {
                     .video_surface
                     .as_ref()
                     .unwrap_or_else(|| self.window.wl_surface());
+                surf.set_buffer_transform(wl_output::Transform::Normal);
                 if let Err(err) = buffer.attach_to(surf) {
                     warn!("attach SHM buffer failed: {err}");
                     return;
@@ -988,10 +1119,7 @@ impl WindowHandler for ViewerApp {
         if self.active_dmabuf_buf.is_none() {
             self.shm_dirty = true;
         } else {
-            self.apply_video_viewport();
-            if let Some(vs) = &self.video_surface {
-                vs.commit();
-            }
+            self.dmabuf_dirty = true;
         }
     }
 }
@@ -1020,10 +1148,51 @@ impl DmabufHandler for ViewerApp {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
         buffer: wl_buffer::WlBuffer,
     ) {
-        if let Some(old) = self.active_dmabuf_buf.replace(buffer) {
+        let pending = self
+            .pending_dmabufs
+            .iter()
+            .position(|p| p.params_id == params.id())
+            .map(|idx| self.pending_dmabufs.remove(idx));
+        params.destroy();
+
+        let Some(pending) = pending else {
+            buffer.destroy();
+            return;
+        };
+        if pending.seq < self.dmabuf_seq {
+            buffer.destroy();
+            return;
+        }
+
+        let dims_changed = self.guest_w != pending.width || self.guest_h != pending.height;
+        self.dmabuf_y0_top = pending.y0_top;
+        self.dmabuf_crop = Some((
+            pending.x,
+            pending.y,
+            pending.width,
+            pending.height,
+            pending.backing_width,
+            pending.backing_height,
+        ));
+        self.guest_w = pending.width;
+        self.guest_h = pending.height;
+        self.input.set_dimensions(self.guest_w, self.guest_h);
+
+        if dims_changed {
+            self.backdrop_dirty = true;
+            self.hud_dirty = true;
+        }
+
+        let first_dmabuf = self.active_dmabuf_buf.is_none();
+        let old_buf = self.active_dmabuf_buf.replace(buffer);
+        self.dmabuf_dirty = true;
+        if self.configured {
+            self.present_dmabuf_frame(None, first_dmabuf || dims_changed);
+        }
+        if let Some(old) = old_buf {
             old.destroy();
         }
     }
@@ -1032,9 +1201,30 @@ impl DmabufHandler for ViewerApp {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
     ) {
-        warn!("compositor rejected DMA-BUF import");
+        let pending = self
+            .pending_dmabufs
+            .iter()
+            .position(|p| p.params_id == params.id())
+            .map(|idx| self.pending_dmabufs.remove(idx));
+        params.destroy();
+
+        if let Some(p) = pending {
+            warn!(
+                "compositor rejected DMA-BUF import ({}x{} backing={}x{} fourcc={} mod=0x{:016x} planes={} y0_top={})",
+                p.width,
+                p.height,
+                p.backing_width,
+                p.backing_height,
+                format_fourcc(p.fourcc),
+                p.modifier,
+                p.num_planes,
+                p.y0_top,
+            );
+        } else {
+            warn!("compositor rejected DMA-BUF import");
+        }
     }
 
     fn released(
@@ -1413,19 +1603,21 @@ impl Dispatch2<wl_keyboard::WlKeyboard, ViewerApp> for KbdDispatch {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
                 if matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
-                    let mut file = File::from(fd);
-                    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-                    if file.read_to_end(&mut bytes).is_ok() {
-                        // Trim trailing NUL terminator if present in the Wayland keymap buffer.
-                        while bytes.last() == Some(&0) {
-                            bytes.pop();
-                        }
-                        let ctx = XkbContext::default();
-                        match ctx.keymap_from_bytes(WriteToLog, None, &bytes) {
-                            Ok(keymap) => {
-                                state.kbvm_table = Some(keymap.to_builder().build_lookup_table());
+                    let file = File::from(fd);
+                    match read_xkb_keymap_bytes(&file, size) {
+                        Ok(Some(bytes)) => {
+                            let ctx = XkbContext::default();
+                            match ctx.keymap_from_bytes(WriteToLog, None, &bytes) {
+                                Ok(keymap) => {
+                                    state.kbvm_table =
+                                        Some(keymap.to_builder().build_lookup_table());
+                                }
+                                Err(err) => debug!("kbvm failed to parse compositor keymap: {err}"),
                             }
-                            Err(err) => debug!("kbvm failed to parse compositor keymap: {err}"),
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            debug!("failed to read compositor XKB keymap ({size} bytes): {err}");
                         }
                     }
                 }
@@ -1521,3 +1713,123 @@ impl ProvidesRegistryState for ViewerApp {
 }
 
 delegate_dispatch2!(ViewerApp);
+
+const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a Wayland `wl_keyboard::keymap` FD starting at offset 0 via `pread`, without advancing the
+/// compositor's shared open-file-description offset.
+fn read_xkb_keymap_bytes(file: &File, size: u32) -> std::io::Result<Option<Vec<u8>>> {
+    let Ok(len) = usize::try_from(size) else {
+        return Ok(None);
+    };
+    if len == 0 || len > MAX_KEYMAP_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = vec![0u8; len];
+    file.read_exact_at(&mut bytes, 0)?;
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
+fn dmabuf_viewport_source_y(cy: u32, ch: u32, bh: u32, y0_top: bool) -> u32 {
+    if y0_top {
+        bh.saturating_sub(cy.saturating_add(ch))
+    } else {
+        cy
+    }
+}
+
+fn dmabuf_damage_rect(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bh: i32,
+    y0_top: bool,
+) -> (i32, i32, i32, i32) {
+    let x = x.max(0);
+    let y = y.max(0);
+    let w = w.max(1);
+    let h = h.max(1);
+    if y0_top {
+        let flipped_y = bh.saturating_sub(y.saturating_add(h)).max(0);
+        let clamped_h = h.min(bh.saturating_sub(flipped_y)).max(1);
+        (x, flipped_y, w, clamped_h)
+    } else {
+        (x, y, w, h)
+    }
+}
+
+fn format_fourcc(fourcc: u32) -> String {
+    let bytes = fourcc.to_le_bytes();
+    if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        format!(
+            "{}{}{}{} (0x{fourcc:08x})",
+            char::from(bytes[0]),
+            char::from(bytes[1]),
+            char::from(bytes[2]),
+            char::from(bytes[3])
+        )
+    } else {
+        format!("0x{fourcc:08x}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::*;
+
+    #[test]
+    fn read_xkb_keymap_ignores_shared_eof_cursor() {
+        let mut tmp = tempfile::tempfile().expect("create tempfile");
+        let payload = b"xkb_keymap { xkb_keycodes \"test\" {}; };\0";
+        tmp.write_all(payload).expect("write keymap");
+        // Simulate a shared compositor memfd whose open-file-description offset is already at EOF.
+        let end = tmp.seek(SeekFrom::End(0)).expect("seek end");
+        assert_eq!(end, payload.len() as u64);
+
+        let bytes = read_xkb_keymap_bytes(&tmp, u32::try_from(payload.len()).expect("len fits"))
+            .expect("pread keymap")
+            .expect("non-empty keymap");
+        assert_eq!(bytes, &payload[..payload.len() - 1]);
+
+        // Verify `pread` did not move the shared file offset.
+        let pos = tmp.stream_position().expect("read pos");
+        assert_eq!(pos, end);
+    }
+
+    #[test]
+    fn read_xkb_keymap_skips_zero_and_nul_only() {
+        let mut tmp = tempfile::tempfile().expect("create tempfile");
+        tmp.write_all(&[0, 0, 0]).expect("write nuls");
+        assert!(read_xkb_keymap_bytes(&tmp, 0).expect("zero size").is_none());
+        assert!(
+            read_xkb_keymap_bytes(&tmp, 3)
+                .expect("nul-only keymap")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dmabuf_flipped_viewport_and_damage_math() {
+        assert_eq!(dmabuf_viewport_source_y(100, 400, 1080, false), 100);
+        assert_eq!(dmabuf_viewport_source_y(100, 400, 1080, true), 580);
+        assert_eq!(
+            dmabuf_damage_rect(10, 20, 300, 200, 1080, false),
+            (10, 20, 300, 200)
+        );
+        assert_eq!(
+            dmabuf_damage_rect(10, 20, 300, 200, 1080, true),
+            (10, 860, 300, 200)
+        );
+        assert_eq!(format_fourcc(0x3432_5258), "XR24 (0x34325258)");
+    }
+}

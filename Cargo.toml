@@ -1,6 +1,6 @@
 [package]
 name = "droid"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Lightweight Linux/Wayland Android sandbox and BlueStacks alternative"

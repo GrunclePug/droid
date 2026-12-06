@@ -64,7 +64,8 @@ pub struct DmaBufScanout {
     pub fourcc: u32,
     /// DRM format modifier (64-bit).
     pub modifier: u64,
-    /// `true` if row 0 is at the top; `false` requires Wayland `Y_INVERT`.
+    /// QEMU `y0_top` flag (`false` = standard DRM/Wayland top-down memory layout;
+    /// `true` = OpenGL bottom-up layout requiring vertical flip on Wayland).
     pub y0_top: bool,
 }
 
