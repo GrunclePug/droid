@@ -222,7 +222,6 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "tempfile",
- "thiserror",
  "toml",
  "wayland-client",
  "wayland-protocols",

@@ -10,6 +10,11 @@ repository = "https://github.com/grunclepug/droid"
 [lints.rust]
 unsafe_code = "forbid"
 
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "warn"
+
 [profile.release]
 strip = true
 lto = "thin"
@@ -24,7 +29,7 @@ opt-level = 2
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 kbvm = "0.2"
 log = "0.4"
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "bold", "size_16", "size_20", "unicode-basic-latin"] }
@@ -32,7 +37,6 @@ png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smithay-client-toolkit = { version = "0.21", default-features = false }
-thiserror = "2"
 toml = "1"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
