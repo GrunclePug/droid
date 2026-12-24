@@ -272,6 +272,7 @@ pub fn resolve_android_key_name(name: &str) -> String {
 
 /// Touch-mapper profile loaded from TOML (per-app or global).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TouchProfile {
     /// Profile display name.
     pub name: String,
@@ -300,6 +301,7 @@ pub struct TouchProfile {
 
 /// Single tap action at normalized `(x, y)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TapBinding {
     /// Key name (e.g. `"Space"`, `"R"`).
     pub key: String,
@@ -314,6 +316,7 @@ pub struct TapBinding {
 
 /// Touch-and-hold action at normalized `(x, y)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HoldBinding {
     /// Key name (e.g. `"F"`, `"Shift"`).
     pub key: String,
@@ -328,6 +331,7 @@ pub struct HoldBinding {
 
 /// Timed swipe gesture from `(x1, y1)` to `(x2, y2)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwipeBinding {
     /// Trigger key name.
     pub key: String,
@@ -353,6 +357,7 @@ const fn default_swipe_ms() -> u32 {
 
 /// Virtual 4-key analog joystick centered at `(cx, cy)` with radius `radius`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WasdStickBinding {
     /// Up key (default `"W"`).
     #[serde(default = "default_w")]
@@ -392,6 +397,7 @@ fn default_d() -> String {
 
 /// Two-finger pinch zoom centered at `(cx, cy)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinchZoomBinding {
     /// Optional key to zoom in (spread fingers apart).
     #[serde(default)]
@@ -432,6 +438,7 @@ const fn default_pinch_ms() -> u32 {
 
 /// FPS pointer-lock mouse-look touch anchor with automatic recentering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MouseLookBinding {
     /// Optional key to toggle pointer-lock mouse-look (default `"F8"`).
     #[serde(default = "default_mouse_look_key")]
@@ -703,6 +710,38 @@ fire_pos = [0.90, 0.65]
         assert_eq!(p.tap.len(), 1);
         assert_eq!(p.wasd_stick.len(), 1);
         assert!(p.mouse_look.is_some());
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_in_every_table() {
+        let good = toml::to_string(&TouchProfile {
+            swipe: vec![SwipeBinding {
+                key: "Q".into(),
+                x1: 0.5,
+                y1: 0.7,
+                x2: 0.5,
+                y2: 0.3,
+                duration_ms: 120,
+                label: None,
+            }],
+            ..TouchProfile::default_fps_profile()
+        })
+        .unwrap();
+        assert!(TouchProfile::from_toml_str(&good).is_ok());
+        for header in [
+            "",
+            "[[tap]]\n",
+            "[[hold]]\n",
+            "[[swipe]]\n",
+            "[[wasd_stick]]\n",
+            "[[pinch_zoom]]\n",
+            "[mouse_look]\n",
+        ] {
+            let typo = good.replacen(header, &format!("{header}typo_key = 1\n"), 1);
+            assert_ne!(typo, good, "{header:?} missing from the sample profile");
+            let err = format!("{:#}", TouchProfile::from_toml_str(&typo).unwrap_err());
+            assert!(err.contains("typo_key"), "{header:?}: {err}");
+        }
     }
 
     #[test]

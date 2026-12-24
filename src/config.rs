@@ -97,7 +97,7 @@ impl FromStr for DisplayMode {
 
 /// How the guest image is booted by QEMU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BootConfig {
     /// Direct Linux kernel + initrd boot extracted from a Bliss OS / Android-x86 ISO.
     BlissDirect {
@@ -127,6 +127,7 @@ pub enum BootConfig {
 
 /// Persistent configuration stored at `<data_dir>/instances/<name>/instance.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstanceConfig {
     /// Unique instance name.
     pub name: String,
@@ -303,6 +304,27 @@ mod tests {
         cfg.save(&path).unwrap();
         let loaded = InstanceConfig::load(&path).unwrap();
         assert_eq!(cfg, loaded);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_by_name() {
+        let good = toml::to_string_pretty(&sample_config()).unwrap();
+        // The tagged `[boot]` table is last, so appending lands there and prepending at the root.
+        let cases = [
+            ("instance", format!("memory_mb = 4096\n{good}"), "memory_mb"),
+            (
+                "boot",
+                format!("{good}\ndata_dsk = \"/tmp/x\"\n"),
+                "data_dsk",
+            ),
+        ];
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("instance.toml");
+        for (table, raw, key) in cases {
+            fs::write(&path, raw).unwrap();
+            let err = format!("{:#}", InstanceConfig::load(&path).unwrap_err());
+            assert!(err.contains(key), "{table}: {err}");
+        }
     }
 
     #[test]
