@@ -480,6 +480,13 @@ impl InputEngine {
             && !self.picker_active
     }
 
+    /// Return whether a tap, swipe, or pinch is in flight and needs [`HostEvent::Tick`]s to finish.
+    pub const fn has_timed_gesture(&self) -> bool {
+        !(self.active_taps.is_empty()
+            && self.active_swipes.is_empty()
+            && self.active_pinches.is_empty())
+    }
+
     /// Process a single [`HostEvent`] and return the deterministic sequence of [`GuestAction`]s.
     pub fn handle_event(&mut self, event: HostEvent) -> Vec<GuestAction> {
         let mut out = Vec::new();

@@ -11,12 +11,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use calloop::generic::Generic;
+use calloop::ping::{PingSource, make_ping};
+use calloop::{Dispatcher, EventLoop, Interest, Mode, PostAction};
 use kbvm::lookup::LookupTable;
 use kbvm::xkb::Context as XkbContext;
 use kbvm::xkb::diagnostic::WriteToLog;
 use kbvm::{Components, Keycode};
 use log::{debug, info, warn};
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
 use smithay_client_toolkit::data_device_manager::data_source::{
@@ -44,7 +47,7 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
-use wayland_client::backend::{ObjectId, WaylandError};
+use wayland_client::backend::{ObjectId, ReadEventsGuard, WaylandError};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_keyboard::KeyState;
@@ -73,6 +76,9 @@ use crate::ipc::{IpcRequest, send_request};
 use crate::keymap::{MouseButton, TouchProfile};
 use crate::paths::AppPaths;
 
+/// Interval between steps of a running tap, swipe, or pinch gesture.
+const GESTURE_TICK: Duration = Duration::from_millis(8);
+
 /// Configuration options for launching the Wayland viewer.
 #[derive(Debug, Clone, Default)]
 pub struct ViewerOptions {
@@ -84,8 +90,6 @@ pub struct ViewerOptions {
     pub picker_on: bool,
     /// Optional auto-exit timeout in milliseconds (used by headless verification tests).
     pub exit_after_ms: Option<u64>,
-    /// Optional scripted host input events to replay after the window maps (for tests).
-    pub scripted_events: Vec<HostEvent>,
 }
 
 /// Attach the Wayland viewer to an already-running instance.
@@ -97,9 +101,15 @@ pub fn attach_viewer(paths: &AppPaths, name: &str, options: ViewerOptions) -> Re
 
     let profile =
         load_profile_for_viewer(paths, options.profile.as_deref(), config.profile.as_deref())?;
-    let dbus_client =
-        QemuDisplayClient::connect(&status.dbus_addr, 0, true, Duration::from_secs(10))
-            .context("connect Wayland viewer to QEMU D-Bus display")?;
+    let (waker, wakeups) = make_ping().context("create D-Bus wakeup source")?;
+    let dbus_client = QemuDisplayClient::connect(
+        &status.dbus_addr,
+        0,
+        true,
+        Duration::from_secs(10),
+        Some(waker),
+    )
+    .context("connect Wayland viewer to QEMU D-Bus display")?;
 
     let (gw, gh) = dbus_client.initial_size();
     let control_sock = paths.control_socket(name);
@@ -110,7 +120,7 @@ pub fn attach_viewer(paths: &AppPaths, name: &str, options: ViewerOptions) -> Re
         gw.max(config.width),
         gh.max(config.height),
         status.mode,
-        Some(dbus_client),
+        Some((dbus_client, wakeups)),
         Some(control_sock),
         Some(profile),
         options,
@@ -183,11 +193,12 @@ fn run_wayland_loop(
     initial_w: u32,
     initial_h: u32,
     initial_mode: DisplayMode,
-    dbus_client: Option<QemuDisplayClient>,
+    dbus: Option<(QemuDisplayClient, PingSource)>,
     control_sock: Option<PathBuf>,
     profile: Option<TouchProfile>,
     options: ViewerOptions,
 ) -> Result<()> {
+    let (dbus_client, dbus_wakeups) = dbus.unzip();
     let conn = Connection::connect_to_env().context("connect to Wayland display")?;
     let (globals, mut event_queue) =
         registry_queue_init::<ViewerApp>(&conn).context("init Wayland registry")?;
@@ -314,6 +325,9 @@ fn run_wayland_loop(
         dmabuf_dirty: false,
         shm_dirty: dbus_client.is_none(),
         hud_dirty: true,
+        video_frame_pending: false,
+        hud_frame_pending: false,
+        last_tick: None,
         dbus_cmd: dbus_client.as_ref().map(QemuDisplayClient::command_sender),
         dbus_client,
         control_sock,
@@ -358,95 +372,87 @@ fn run_wayland_loop(
         .roundtrip(&mut app)
         .context("initial Wayland roundtrip")?;
 
-    let start_time = Instant::now();
-    let mut last_tick = Instant::now();
-    let mut scripted = Some(options.scripted_events);
+    // Every source only has to end the wait: the loop body then drains whatever is ready.
+    let mut event_loop: EventLoop<()> = EventLoop::try_new().context("create event loop")?;
+    let wayland_source = Dispatcher::new(
+        Generic::new(conn.clone(), Interest::READ, Mode::Level),
+        |_, _, _| Ok(PostAction::Continue),
+    );
+    let wayland_token = event_loop
+        .handle()
+        .register_dispatcher(wayland_source.clone())
+        .context("watch Wayland connection")?;
+    if let Some(wakeups) = dbus_wakeups {
+        event_loop
+            .handle()
+            .insert_source(wakeups, |(), (), ()| {})
+            .map_err(|err| err.error)
+            .context("watch D-Bus wakeups")?;
+    }
 
-    while !app.closed {
-        if let Some(limit_ms) = options.exit_after_ms
-            && start_time.elapsed() >= Duration::from_millis(limit_ms)
-        {
-            break;
-        }
+    let exit_at = options
+        .exit_after_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
 
-        // Dispatch Wayland events without blocking D-Bus frame updates.
+    loop {
         event_queue
             .dispatch_pending(&mut app)
             .context("dispatch Wayland queue")?;
-        flush_wayland(&conn)?;
-        read_wayland_nonblocking(&conn)?;
-        event_queue
-            .dispatch_pending(&mut app)
-            .context("dispatch Wayland queue after read")?;
-
-        // Replay scripted test events once the window is configured.
-        if app.configured
-            && let Some(events) = scripted.take()
-        {
-            for ev in events {
-                app.process_host_event(ev, &qh);
-            }
+        if app.closed || exit_at.is_some_and(|at| Instant::now() >= at) {
+            return Ok(());
         }
-
-        // Drain incoming QEMU D-Bus scanout & clipboard events.
         app.drain_dbus_events(&qh);
+        let tick_at = app.advance_gestures(&qh);
+        app.present_pending(&qh);
 
-        // Tick time-based touch gestures (swipes, taps, pinches) at ~120 Hz.
-        let now = Instant::now();
-        let dt_ms = u32::try_from(now.duration_since(last_tick).as_millis()).unwrap_or(16);
-        if dt_ms >= 8 {
-            last_tick = now;
-            app.process_host_event(HostEvent::Tick { dt_ms }, &qh);
+        // Also wait for the socket to drain if the compositor is not keeping up with requests.
+        let wait_writable = !flush_wayland(&conn)?;
+        if wayland_source.as_source_ref().interest.writable != wait_writable {
+            wayland_source.as_source_mut().interest.writable = wait_writable;
+            event_loop
+                .handle()
+                .update(&wayland_token)
+                .context("update Wayland readiness interest")?;
         }
 
-        // Present pending backdrop, DMA-BUF, SHM, or HUD updates once configured.
-        if app.configured {
-            if app.backdrop_dirty {
-                app.present_backdrop();
-            }
-            if app.dmabuf_dirty && app.active_dmabuf_buf.is_some() {
-                app.present_dmabuf_frame(None, true);
-            }
-            if app.shm_dirty && app.active_dmabuf_buf.is_none() {
-                app.present_shm_frame();
-            }
-            if app.hud_dirty {
-                app.present_hud_overlay();
-            }
-        }
-
-        flush_wayland(&conn)?;
-        thread::sleep(Duration::from_millis(4));
+        let Some(read_guard) = event_queue.prepare_read() else {
+            continue;
+        };
+        let timeout = [tick_at, exit_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        event_loop
+            .dispatch(timeout, &mut ())
+            .context("wait for viewer events")?;
+        read_wayland(read_guard)?;
     }
-
-    Ok(())
 }
 
-fn flush_wayland(conn: &Connection) -> Result<()> {
+/// Send buffered requests; `false` means the socket is full and some are still queued.
+fn flush_wayland(conn: &Connection) -> Result<bool> {
     match conn.flush() {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(WaylandError::Io(err))
             if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
         {
-            Ok(())
+            Ok(false)
         }
         Err(err) => Err(err).context("Wayland display connection failed while flushing"),
     }
 }
 
-fn read_wayland_nonblocking(conn: &Connection) -> Result<()> {
-    if let Some(guard) = conn.prepare_read() {
-        match guard.read() {
-            Ok(_) => Ok(()),
-            Err(WaylandError::Io(err))
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err).context("Wayland display connection failed while reading"),
+/// Queue the events that have arrived, if any, without blocking.
+fn read_wayland(guard: ReadEventsGuard) -> Result<()> {
+    match guard.read() {
+        Ok(_) => Ok(()),
+        Err(WaylandError::Io(err))
+            if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+        {
+            Ok(())
         }
-    } else {
-        Ok(())
+        Err(err) => Err(err).context("Wayland display connection failed while reading"),
     }
 }
 
@@ -541,6 +547,12 @@ struct ViewerApp {
     dmabuf_dirty: bool,
     shm_dirty: bool,
     hud_dirty: bool,
+    /// The compositor still owes a frame callback for the last SHM video commit.
+    video_frame_pending: bool,
+    /// The compositor still owes a frame callback for the last HUD commit.
+    hud_frame_pending: bool,
+    /// When the running gestures were last advanced (`None` while none is running).
+    last_tick: Option<Instant>,
 
     dbus_client: Option<QemuDisplayClient>,
     dbus_cmd: Option<Sender<DisplayCommand>>,
@@ -632,6 +644,56 @@ impl ViewerApp {
                 }
                 ScanoutEvent::Disabled | ScanoutEvent::CursorDefine { .. } => {}
             }
+        }
+    }
+
+    /// Advance running gestures and return when they are next due, or `None` if none is running.
+    fn advance_gestures(&mut self, qh: &QueueHandle<Self>) -> Option<Instant> {
+        if !self.input.has_timed_gesture() {
+            self.last_tick = None;
+            return None;
+        }
+        let now = Instant::now();
+        let mut last = *self.last_tick.get_or_insert(now);
+        let elapsed = now.duration_since(last);
+        if elapsed >= GESTURE_TICK {
+            let dt_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+            // Carry the sub-millisecond remainder over so gestures keep their configured duration.
+            last += Duration::from_millis(u64::from(dt_ms));
+            self.last_tick = Some(last);
+            self.process_host_event(HostEvent::Tick { dt_ms }, qh);
+        }
+        if !self.input.has_timed_gesture() {
+            // The next gesture may start much later, and that pause is not part of it.
+            self.last_tick = None;
+            return None;
+        }
+        Some(last + GESTURE_TICK)
+    }
+
+    /// Present whatever changed since the last call, once the window is configured.
+    ///
+    /// SHM video and HUD redraws copy whole frames, so they wait for the compositor's frame
+    /// callback. A resize skips that wait: every layer has to change size together.
+    fn present_pending(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured {
+            return;
+        }
+        let resized = self.backdrop_dirty;
+        if self.backdrop_dirty {
+            self.present_backdrop();
+        }
+        if self.dmabuf_dirty && self.active_dmabuf_buf.is_some() {
+            self.present_dmabuf_frame(None, true);
+        }
+        if self.shm_dirty
+            && self.active_dmabuf_buf.is_none()
+            && (resized || !self.video_frame_pending)
+        {
+            self.present_shm_frame(qh);
+        }
+        if self.hud_dirty && (resized || !self.hud_frame_pending) {
+            self.present_hud_overlay(qh);
         }
     }
 
@@ -854,7 +916,7 @@ impl ViewerApp {
         }
     }
 
-    fn present_shm_frame(&mut self) {
+    fn present_shm_frame(&mut self, qh: &QueueHandle<Self>) {
         let w = self.shm_fb.width;
         let h = self.shm_fb.height;
         if w == 0 || h == 0 || self.shm_fb.argb.is_empty() {
@@ -882,7 +944,9 @@ impl ViewerApp {
                 }
                 surf.damage_buffer(0, 0, iw, ih);
                 self.apply_video_viewport();
+                surf.frame(qh, FrameCallbackData(surf.clone()));
                 surf.commit();
+                self.video_frame_pending = true;
                 if self.video_surface.is_some() {
                     self.window.commit();
                 }
@@ -893,7 +957,7 @@ impl ViewerApp {
         }
     }
 
-    fn present_hud_overlay(&mut self) {
+    fn present_hud_overlay(&mut self, qh: &QueueHandle<Self>) {
         let Some(hud_surf) = self.hud_surface.clone() else {
             self.hud_dirty = false;
             return;
@@ -921,7 +985,9 @@ impl ViewerApp {
                     return;
                 }
                 hud_surf.damage_buffer(0, 0, iw, ih);
+                hud_surf.frame(qh, FrameCallbackData(hud_surf.clone()));
                 hud_surf.commit();
+                self.hud_frame_pending = true;
                 self.window.commit();
                 self.active_hud_buf = Some(buffer);
                 self.hud_dirty = false;
@@ -1040,9 +1106,14 @@ impl CompositorHandler for ViewerApp {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if self.hud_surface.as_ref() == Some(surface) {
+            self.hud_frame_pending = false;
+        } else {
+            self.video_frame_pending = false;
+        }
     }
 
     fn surface_enter(

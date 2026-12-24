@@ -104,14 +104,14 @@ pub fn run_supervisor(paths: &AppPaths, name: &str, options: StartOptions) -> Re
     );
 
     // Connect a persistent D-Bus listener for direct input injection & SHM scanout screenshots.
-    let display = match QemuDisplayClient::connect(&vm.dbus_addr, 0, false, Duration::from_secs(10))
-    {
-        Ok(client) => Some(client),
-        Err(err) => {
-            warn!("supervisor D-Bus listener connect failed (will rely on ADB): {err:#}");
-            None
-        }
-    };
+    let display =
+        match QemuDisplayClient::connect(&vm.dbus_addr, 0, false, Duration::from_secs(10), None) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                warn!("supervisor D-Bus listener connect failed (will rely on ADB): {err:#}");
+                None
+            }
+        };
 
     let shm_fb = Arc::new(Mutex::new(ShmFramebuffer::default()));
     let has_scanout = Arc::new(Mutex::new(false));

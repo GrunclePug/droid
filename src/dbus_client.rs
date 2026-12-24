@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use calloop::ping::Ping;
 use log::{debug, warn};
 use zbus::connection::Builder as ConnBuilder;
 use zbus::{Connection, Fd, OwnedFd, interface, proxy};
@@ -274,15 +275,33 @@ trait QemuClipboard {
     fn request(&self, selection: u32, mimes: Vec<&str>) -> zbus::Result<(String, Vec<u8>)>;
 }
 
-struct ListenerV1 {
+/// Sending half of the display event channel, waking the receiver's event loop if it has one.
+#[derive(Clone)]
+struct EventSender {
     tx: Sender<ScanoutEvent>,
+    waker: Option<Ping>,
+}
+
+impl EventSender {
+    fn send(&self, event: ScanoutEvent) {
+        // A failed send means the client is shutting down, so there is nobody left to wake.
+        if self.tx.send(event).is_ok()
+            && let Some(waker) = &self.waker
+        {
+            waker.ping();
+        }
+    }
+}
+
+struct ListenerV1 {
+    tx: EventSender,
 }
 
 #[interface(name = "org.qemu.Display1.Listener")]
 impl ListenerV1 {
     #[zbus(name = "Scanout")]
     fn scanout(&self, width: u32, height: u32, stride: u32, pixman_format: u32, data: Vec<u8>) {
-        let _ = self.tx.send(ScanoutEvent::ShmScanout {
+        self.tx.send(ScanoutEvent::ShmScanout {
             width,
             height,
             stride,
@@ -306,7 +325,7 @@ impl ListenerV1 {
         pixman_format: u32,
         data: Vec<u8>,
     ) {
-        let _ = self.tx.send(ScanoutEvent::ShmUpdate {
+        self.tx.send(ScanoutEvent::ShmUpdate {
             x,
             y,
             width,
@@ -333,7 +352,7 @@ impl ListenerV1 {
         y0_top: bool,
     ) {
         let fd: StdOwnedFd = dmabuf.into();
-        let _ = self.tx.send(ScanoutEvent::DmaBufScanout(DmaBufScanout {
+        self.tx.send(ScanoutEvent::DmaBufScanout(DmaBufScanout {
             planes: vec![DmaBufPlane {
                 fd,
                 offset: 0,
@@ -353,7 +372,7 @@ impl ListenerV1 {
 
     #[zbus(name = "UpdateDMABUF")]
     fn update_dmabuf(&self, x: i32, y: i32, width: i32, height: i32) {
-        let _ = self.tx.send(ScanoutEvent::DmaBufUpdate {
+        self.tx.send(ScanoutEvent::DmaBufUpdate {
             x,
             y,
             width,
@@ -363,7 +382,7 @@ impl ListenerV1 {
 
     #[zbus(name = "Disable")]
     fn disable(&self) {
-        let _ = self.tx.send(ScanoutEvent::Disabled);
+        self.tx.send(ScanoutEvent::Disabled);
     }
 
     #[zbus(name = "MouseSet")]
@@ -371,7 +390,7 @@ impl ListenerV1 {
 
     #[zbus(name = "CursorDefine")]
     fn cursor_define(&self, width: i32, height: i32, hot_x: i32, hot_y: i32, data: Vec<u8>) {
-        let _ = self.tx.send(ScanoutEvent::CursorDefine {
+        self.tx.send(ScanoutEvent::CursorDefine {
             width,
             height,
             hot_x,
@@ -387,7 +406,7 @@ impl ListenerV1 {
 }
 
 struct ListenerDmabuf2 {
-    tx: Sender<ScanoutEvent>,
+    tx: EventSender,
 }
 
 #[interface(name = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2")]
@@ -426,7 +445,7 @@ impl ListenerDmabuf2 {
                 stride: strd,
             });
         }
-        let _ = self.tx.send(ScanoutEvent::DmaBufScanout(DmaBufScanout {
+        self.tx.send(ScanoutEvent::DmaBufScanout(DmaBufScanout {
             planes,
             x,
             y,
@@ -443,7 +462,7 @@ impl ListenerDmabuf2 {
 
 struct ClientClipboard {
     host_text: Arc<Mutex<String>>,
-    tx: Sender<ScanoutEvent>,
+    tx: EventSender,
     bus_conn: Connection,
 }
 
@@ -471,7 +490,7 @@ impl ClientClipboard {
             && let Ok((_mime, bytes)) = proxy.request(0, wants).await
             && let Ok(text) = String::from_utf8(bytes)
         {
-            let _ = self.tx.send(ScanoutEvent::ClipboardText(text));
+            self.tx.send(ScanoutEvent::ClipboardText(text));
         }
     }
 
@@ -510,15 +529,20 @@ pub struct QemuDisplayClient {
 impl QemuDisplayClient {
     /// Connect to QEMU's private D-Bus address, wait until `org.qemu` is ready, register the P2P
     /// scanout listener (and optionally clipboard sync), and spawn the background I/O thread.
+    ///
+    /// `waker` is pinged after every queued [`ScanoutEvent`], for callers that sleep in an event
+    /// loop and drain with [`Self::try_recv_event`] instead of blocking on the channel.
     pub fn connect(
         dbus_addr: &str,
         head: u32,
         enable_clipboard: bool,
         timeout: Duration,
+        waker: Option<Ping>,
     ) -> Result<Self> {
         let addr = dbus_addr.to_string();
         let (cmd_tx, cmd_rx) = mpsc::channel::<DisplayCommand>();
-        let (event_tx, event_rx) = mpsc::channel::<ScanoutEvent>();
+        let (tx, event_rx) = mpsc::channel::<ScanoutEvent>();
+        let event_tx = EventSender { tx, waker };
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, u32)>>();
 
         let worker = thread::Builder::new()
@@ -605,7 +629,7 @@ async fn connect_session(
     head: u32,
     enable_clipboard: bool,
     timeout: Duration,
-    event_tx: Sender<ScanoutEvent>,
+    event_tx: EventSender,
 ) -> Result<ConnectedSession<'static>> {
     let console_path = format!("/org/qemu/Display1/Console_{head}");
     let host_clipboard = Arc::new(Mutex::new(String::new()));
@@ -732,7 +756,7 @@ fn run_dbus_worker(
     enable_clipboard: bool,
     timeout: Duration,
     cmd_rx: Receiver<DisplayCommand>,
-    event_tx: Sender<ScanoutEvent>,
+    event_tx: EventSender,
     ready_tx: Sender<Result<(u32, u32)>>,
 ) -> Result<()> {
     let session = match zbus::block_on(connect_session(

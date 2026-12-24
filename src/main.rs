@@ -461,7 +461,6 @@ fn run(cli: Cli) -> Result<()> {
                     keymap_on: args.keymap,
                     picker_on: args.picker,
                     exit_after_ms: args.exit_after_ms,
-                    scripted_events: Vec::new(),
                 },
             )?;
         }
@@ -488,7 +487,6 @@ fn run(cli: Cli) -> Result<()> {
                     keymap_on: keymap,
                     picker_on: false,
                     exit_after_ms: None,
-                    scripted_events: Vec::new(),
                 },
             );
             if stop_on_close {
@@ -746,7 +744,6 @@ fn run(cli: Cli) -> Result<()> {
                     keymap_on: keymap,
                     picker_on: picker,
                     exit_after_ms,
-                    scripted_events: Vec::new(),
                 },
             )?;
         }
