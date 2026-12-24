@@ -121,6 +121,8 @@ droid profile-init shooter
 
 Use `Ctrl+Shift+P` inside the viewer to hover over any on-screen control and left-click to copy `x = 0.xxxx, y = 0.xxxx` directly to the host clipboard. Profiles support `[[tap]]`, `[[hold]]`, `[[swipe]]`, `[[wasd_stick]]`, `[[pinch_zoom]]`, and `[mouse_look]`.
 
+Unknown keys in a profile or in `instance.toml` are errors, so a misspelled setting is reported instead of ignored.
+
 ## Agent & Automation Control Plane
 
 Every running instance binds `$XDG_RUNTIME_DIR/droid/<name>/control.sock` serving newline-delimited JSON requests. All automation subcommands (`status`, `screenshot`, `ui-tree`, `tap`, `swipe`, `type`, `key`, `mode`, `apk install`, `launch`, `logcat`, `stop`) communicate over this socket and accept `--json` for deterministic machine parsing.
@@ -130,10 +132,15 @@ Every running instance binds `$XDG_RUNTIME_DIR/droid/<name>/control.sock` servin
 ```sh
 make run ARGS="list"
 make test
+make fmt
 make lint
+make vuln    # cargo audit
+make ci      # fmt-check, lint, test, vuln
 make build
 make clean
 ```
+
+`make test` includes viewer tests in a private headless Wayland session. They need `river`, `swm` (from `stream`), `grim`, and `dbus-daemon`, and fail if one is missing. Set `DROID_SKIP_HEADLESS=1` to skip them.
 
 ## Contributing
 
